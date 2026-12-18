@@ -23,6 +23,7 @@ public struct QuotaResetNotificationState: Codable, Equatable, Sendable {
 private struct QuotaResetCycle: Codable, Equatable, Sendable {
     let start: Date?
     let isArmed: Bool
+    let poolID: String?
 }
 
 public struct QuotaResetDetection: Equatable, Sendable {
@@ -48,7 +49,8 @@ public enum QuotaResetDetector {
         let primary = (
             duration: snapshot.windowDuration,
             cycleStart: snapshot.windowStartedAt,
-            hasUsage: snapshot.remainingPercent < 100
+            hasUsage: snapshot.remainingPercent < 100,
+            poolID: snapshot.poolID
         )
         var windows = [primary]
         if let secondary = snapshot.secondaryWindow,
@@ -56,7 +58,7 @@ public enum QuotaResetDetector {
            duration != primary.duration
         {
             let cycleStart = secondary.resetsAt?.addingTimeInterval(-duration)
-            windows.append((duration, cycleStart, secondary.usedPercent > 0.5))
+            windows.append((duration, cycleStart, secondary.usedPercent > 0.5, secondary.poolID))
         }
 
         // Legacy state did not record which window supplied the cycle start.
@@ -64,7 +66,9 @@ public enum QuotaResetDetector {
         var latestReset: Date?
         for window in windows {
             guard let duration = window.duration, duration.isFinite, duration > 0 else { continue }
-            let old = cycles[duration]
+            // A different limiting model can have a later reset even in the same
+            // reporting period. Start a new baseline only for the affected window.
+            let old = cycles[duration].flatMap { $0.poolID == window.poolID ? $0 : nil }
             let drift = old?.start.flatMap { start in window.cycleStart?.timeIntervalSince(start) }
             if let drift, drift < -sameCycleTimestampTolerance { continue }
 
@@ -72,12 +76,13 @@ public enum QuotaResetDetector {
                let drift, drift > sameCycleTimestampTolerance,
                let cycleStart = window.cycleStart
             {
-                cycles[duration] = QuotaResetCycle(start: cycleStart, isArmed: false)
+                cycles[duration] = QuotaResetCycle(start: cycleStart, isArmed: false, poolID: window.poolID)
                 latestReset = latest(latestReset, cycleStart)
             } else {
                 cycles[duration] = QuotaResetCycle(
                     start: latest(old?.start, window.cycleStart),
-                    isArmed: old?.isArmed == true || window.hasUsage
+                    isArmed: old?.isArmed == true || window.hasUsage,
+                    poolID: window.poolID
                 )
             }
         }

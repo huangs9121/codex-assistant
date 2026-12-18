@@ -274,8 +274,11 @@ final class StatusPanelModel: ObservableObject {
     }
 
     func selectQuotaProvider(_ provider: QuotaProvider) {
+        guard displayMode != .island || provider != .gemini else { return }
         selectedQuotaProvider = provider
         defaults.set(provider.rawValue, forKey: "selectedQuotaProvider")
+        // Prior to explicit multi-selection the menu follows the selected provider.
+        updateStatusBarProviders(DisplayPreferences(defaults: defaults).statusBarProviders)
         snapshot = quotaSnapshot(for: provider)
         notifyContentChange()
         onQuotaProviderChange?()

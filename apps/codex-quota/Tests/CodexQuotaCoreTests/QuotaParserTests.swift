@@ -162,6 +162,25 @@ enum QuotaParserTests {
             ("Codex label defaults to visible", testDefaultCodexLabel),
             ("launch notice defaults to not shown", testLaunchNoticeDefaultsToNotShown),
             ("launch notice dismissal persists", testLaunchNoticeDismissalPersists),
+            ("single Codex indicator uses one limiting window for percent and reset", {
+                let now = Date(timeIntervalSince1970: 100)
+                let weekly = now.addingTimeInterval(86_400)
+                let short = now.addingTimeInterval(3_600)
+                let snapshot = QuotaSnapshot(remainingPercent: 0, observedAt: now, resetsAt: weekly,
+                    windowDuration: 604_800,
+                    secondaryWindow: QuotaWindow(usedPercent: 5, resetsAt: short, windowDuration: 18_000))
+                let panel = StatusPanelQuotaData(snapshot: snapshot, now: now)
+                return panel.primaryWindow?.remainingPercent == 95
+                    && panel.limitingWindow?.remainingPercent == 0 && panel.limitingWindow?.resetsAt == weekly
+                    && StatusPanelQuotaData(snapshot: nil).limitingWindow == nil
+            }),
+            ("island refresh excludes menu-only providers and includes both sides", {
+                let mode = PanelDisplayMode.island
+                return mode.refreshProviders(menu: [.gemini], selected: .codex, dual: true) == [.codex, .claude]
+                    && mode.refreshProviders(menu: [.gemini], selected: .claude, dual: false) == [.claude]
+                    && PanelDisplayMode.menuBar.refreshProviders(menu: [.gemini, .claude], selected: .gemini,
+                                                               dual: true) == [.gemini, .claude]
+            }),
             ("display preferences persist across instances", testDisplayPreferencesPersistence),
             ("invalid stored battery style falls back to native", testInvalidBatteryStyleFallback),
             ("stored false label preference is preserved", testStoredFalseCodexLabel),

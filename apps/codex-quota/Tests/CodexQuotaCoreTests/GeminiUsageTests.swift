@@ -12,6 +12,10 @@ enum GeminiUsageTests {
         ("Gemini array usage_windows format parses percentages and resets", arrayUsageWindowsFormat),
         ("Gemini parser rejects malformed or out-of-range payloads", rejectsMalformedPayloads),
         ("Gemini CLI usage JSON parses 5h and weekly windows while excluding 3p pools", cliUsageJSONParsesAndFiltersThirdParty),
+        ("Gemini group labels do not mask third-party bucket IDs", mixedGroup),
+        ("Gemini ignores unsupported explicit periods even near reset", unsupportedPeriods),
+        ("Gemini changing the limiting model does not count as a reset", switchingModels),
+        ("Gemini retains the same reset baseline across CLI and statusLine", switchingSources),
         ("Status bar provider multi-select preserves custom order, rotates, and keeps at least one", statusBarMultiSelectPreferences),
         ("Dual-row status bar renders compact template image with 2D hit-test segments", mergedStatusBarRendering)
     ] }
@@ -234,6 +238,71 @@ enum GeminiUsageTests {
         let failed = data(["status": "ERROR", "command": ["data": ["groups": []]]])
         return prefixedParsed?.remainingPercent == 98
             && GeminiUsageParser.cliUsageSnapshot(from: failed, observedAt: now) == nil
+    }
+
+    private static func mixedGroup() -> Bool {
+        let payload = data(["groups": [[
+            "name": "Gemini Models",
+            "buckets": [
+                ["id": "gemini-5h", "remaining_percent": 75],
+                ["id": "3p-5h", "remaining_percent": 1],
+                ["id": "claude-5h", "remaining_percent": 2],
+                ["id": "gpt-weekly", "remaining_percent": 3]
+            ]
+        ]]])
+        let snapshot = GeminiUsageParser.cliUsageSnapshot(from: payload)
+        return snapshot?.remainingPercent == 75 && snapshot?.secondaryWindow == nil
+    }
+
+    private static func unsupportedPeriods() -> Bool {
+        let payload = data(["quota": [
+            "gemini-5h": ["remaining_percent": 87, "window_seconds": 18_000],
+            "gemini-daily": ["remaining_percent": 1, "window_seconds": 86_400, "reset_in_seconds": 1_800],
+            "gemini-monthly": ["remaining_percent": 3, "window_duration_mins": 43_200, "reset_in_seconds": 300_000]
+        ]])
+        let snapshot = GeminiUsageParser.statusLineSnapshot(from: payload)
+        return snapshot?.remainingPercent == 87 && snapshot?.secondaryWindow == nil
+    }
+
+    private static func switchingModels() -> Bool {
+        let now = date("2030-01-01T00:00:00Z")
+        func read(pro: Int, proReset: Int, weeklyReset: Int) -> QuotaSnapshot? {
+            let payload = data(["quota": [
+                "gemini-flash-5h": ["remaining_percent": 40, "reset_in_seconds": 1_000],
+                "gemini-pro-5h": ["remaining_percent": pro, "reset_in_seconds": proReset],
+                "gemini-weekly": ["remaining_percent": 80, "reset_in_seconds": weeklyReset]
+            ]])
+            return GeminiUsageParser.statusLineSnapshot(from: payload, fallbackObservedAt: now)
+        }
+        guard let flash = read(pro: 70, proReset: 2_000, weeklyReset: 100_000),
+              let pro = read(pro: 35, proReset: 2_000, weeklyReset: 100_000),
+              let renewed = read(pro: 38, proReset: 18_000, weeklyReset: 100_000),
+              let week = read(pro: 70, proReset: 2_000, weeklyReset: 604_800) else { return false }
+        let first = QuotaResetDetector.evaluate(flash, state: nil)
+        let switched = QuotaResetDetector.evaluate(pro, state: first.state)
+        guard let data = try? JSONEncoder().encode(switched.state),
+              let restored = try? JSONDecoder().decode(QuotaResetNotificationState.self, from: data)
+        else { return false }
+        return flash.remainingPercent == 40 && pro.remainingPercent == 35
+            && switched.cycleStartToNotify == nil
+            && QuotaResetDetector.evaluate(renewed, state: restored).cycleStartToNotify == now
+            && QuotaResetDetector.evaluate(week, state: restored).cycleStartToNotify == now
+    }
+
+    private static func switchingSources() -> Bool {
+        let now = date("2030-01-01T00:00:00Z")
+        let usage = data(["groups": [[
+            "name": "Gemini Models",
+            "buckets": [["id": "gemini-pro-5h", "remaining_percent": 37, "reset_in_seconds": 1_000]]
+        ]]])
+        let push = data(["quota": [
+            "gemini-pro-5h": ["remaining_percent": 100, "reset_in_seconds": 18_000]
+        ]])
+        guard let before = GeminiUsageParser.cliUsageSnapshot(from: usage, observedAt: now),
+              let after = GeminiUsageParser.statusLineSnapshot(from: push, fallbackObservedAt: now)
+        else { return false }
+        let initial = QuotaResetDetector.evaluate(before, state: nil)
+        return QuotaResetDetector.evaluate(after, state: initial.state).cycleStartToNotify == now
     }
 
     private static func statusBarMultiSelectPreferences() -> Bool {

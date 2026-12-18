@@ -107,11 +107,15 @@ public struct CodexResetEvent: Codable, Equatable, Sendable, Identifiable {
     }
     public var activityAt: Date? { [createdAt, confirmedAt, latestPost?.publishedAt].compactMap { $0 }.max() }
     public var sourceURL: URL? { latestPost?.sourceURL }
+    private var scheduledEnd: Date? {
+        estimate?.through ?? schedule?.through ?? (schedule?.precision == .exact ? schedule?.from : nil)
+    }
+
     public func isUpcoming(now: Date = Date()) -> Bool {
         guard status == .announced else { return false }
         if let activityAt, activityAt > now.addingTimeInterval(300) { return false }
         if ["expired_unconfirmed", "likely_completed"].contains(presentation?.status ?? "") { return false }
-        if let end = estimate?.through ?? schedule?.through { return end > now }
+        if let end = scheduledEnd { return end > now }
         // Unknown-time announcements cannot remain on the panel indefinitely.
         guard let activityAt else { return false }
         return now.timeIntervalSince(activityAt) <= 72 * 3_600
@@ -139,7 +143,7 @@ public struct CodexResetEvent: Codable, Equatable, Sendable, Identifiable {
         case "likely_completed": return language == .english ? "Possibly completed" : "可能已完成"
         default: break
         }
-        if let end = estimate?.through ?? schedule?.through, now > end {
+        if let end = scheduledEnd, now >= end {
             return language == .english ? "Awaiting confirmation" : "待确认"
         }
         return language == .english ? "Announced" : "已预告"
@@ -158,7 +162,7 @@ public struct CodexResetEvent: Codable, Equatable, Sendable, Identifiable {
         }
         if let estimate {
             let label = estimate.timeText(language: language)
-            if let end = estimate.through, now > end {
+            if let end = scheduledEnd, now >= end {
                 return language == .english ? "Estimate passed · \(label)" : "预期已过 · \(label)"
             }
             return label
@@ -167,7 +171,7 @@ public struct CodexResetEvent: Codable, Equatable, Sendable, Identifiable {
             return language == .english ? "Time not announced" : "时间未公布"
         }
         let label = schedule.timeText(language: language)
-        return schedule.through.map { now > $0 } == true
+        return scheduledEnd.map { now >= $0 } == true
             ? (language == .english ? "Estimate passed · \(label)" : "预期已过 · \(label)") : label
     }
 

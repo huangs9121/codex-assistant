@@ -42,38 +42,21 @@ public enum HIDKeyMapping {
         return HIDKeyMappingPair.keyboardUsagePagePrefix | usage
     }
 
-    /// Selects unmodified single-key -> Fn rules that should run in the macOS IOHID
-    /// driver layer (`UserKeyMapping`) so upstream taps (e.g. input methods) and
-    /// system shortcuts observe a genuine hardware Fn / Globe key.
+    /// The dedicated Menu key can act as a hardware Fn / Globe key. HID cannot
+    /// distinguish modifiers, so keep letters, function keys and other shortcuts
+    /// at the event tap where Command-A, Shift-A, etc. still match exactly.
     public static func desiredMappings(for activeRules: [KeyMappingRule]) -> [HIDKeyMappingPair] {
-        let enabledRules = activeRules.filter { $0.isEnabled && $0.isComplete }
-        // Avoid HID-level chaining if another active rule listens to Fn taps.
-        let hasFunctionTapTrigger = enabledRules.contains { rule in
-            if case let .modifierTap(keys, _) = rule.trigger { return keys.contains(63) }
-            return false
+        let menuKeyCode: UInt16 = 110
+        var useMenuAsFn = false
+        for rule in activeRules where rule.isEnabled && rule.isComplete {
+            if case let .modifierTap(keys, _) = rule.trigger, keys.contains(63) { return [] }
+            guard case let .shortcut(source) = rule.trigger, source.keyCode == menuKeyCode else { continue }
+            // An explicit modified Menu shortcut also needs event-level matching.
+            guard source.flags == 0, rule.target?.isFunctionKey == true else { return [] }
+            useMenuAsFn = true
         }
-        guard !hasFunctionTapTrigger else { return [] }
-
-        var modifiedTriggerKeyCodes = Set<UInt16>()
-        for rule in enabledRules {
-            if case let .shortcut(shortcut) = rule.trigger, shortcut.flags != 0 {
-                modifiedTriggerKeyCodes.insert(shortcut.keyCode)
-            }
-        }
-
-        var result: [HIDKeyMappingPair] = []
-        var seenSources = Set<UInt64>()
-        for rule in enabledRules {
-            guard case let .shortcut(source) = rule.trigger,
-                  source.flags == 0,
-                  !modifiedTriggerKeyCodes.contains(source.keyCode),
-                  let target = rule.target,
-                  target.isFunctionKey,
-                  let sourceUsage = hidUsage(forKeyCode: source.keyCode),
-                  seenSources.insert(sourceUsage).inserted else { continue }
-            result.append(HIDKeyMappingPair(sourceUsage: sourceUsage, destinationUsage: HIDKeyMappingPair.functionKeyUsage))
-        }
-        return result
+        guard useMenuAsFn, let source = hidUsage(forKeyCode: menuKeyCode) else { return [] }
+        return [HIDKeyMappingPair(sourceUsage: source, destinationUsage: HIDKeyMappingPair.functionKeyUsage)]
     }
 
     /// Merges our desired HID pairs with existing system `UserKeyMapping` entries while

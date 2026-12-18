@@ -32,9 +32,6 @@ final class DoubleCommandTapController {
         rules = Self.loadRules(from: defaults)
         ownedHIDMappings = Self.loadOwnedHIDMappings(from: defaults)
         resetSequences()
-        hidBackend.setOnEnvironmentChange { [weak self] in
-            self?.reapplyHIDMappingsAfterEnvironmentChange()
-        }
         if !isEnabled && !ownedHIDMappings.isEmpty {
             syncHIDMappings()
         }
@@ -266,6 +263,17 @@ final class DoubleCommandTapController {
     private func syncHIDMappings(force: Bool = false) {
         let shouldApply = isEnabled && isRunning && !isRecording
         let desired = shouldApply ? HIDKeyMapping.desiredMappings(for: activeRules) : []
+        defer {
+            // Only a running, authorized tap with a successfully installed HID
+            // rule needs to observe keyboards and wake events.
+            if shouldApply && !activeHIDMappings.isEmpty && !ownedHIDMappings.isEmpty {
+                hidBackend.setOnEnvironmentChange { [weak self] in
+                    self?.reapplyHIDMappingsAfterEnvironmentChange()
+                }
+            } else {
+                hidBackend.setOnEnvironmentChange(nil)
+            }
+        }
         guard !desired.isEmpty || !ownedHIDMappings.isEmpty,
               let existing = hidBackend.readMappings(),
               Set(existing.map(\.sourceUsage)).count == existing.count else {

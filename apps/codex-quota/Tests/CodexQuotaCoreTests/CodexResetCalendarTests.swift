@@ -23,6 +23,7 @@ enum CodexResetCalendarTests {
         ("AIHOT distinguishes qualified scope and estimates from source claims", testPresentation),
         ("AIHOT does not treat inferred completion as confirmation", testPresentationStatus),
         ("AIHOT panel hides confirmed and expired announcements", testUpcomingOnly),
+        ("AIHOT exact announcements without end expire at the start", testExactStart),
         ("AIHOT panel expires unknown-time announcements after 72 hours", testUnknownTimeExpiry),
         ("AIHOT persists the snapshot ETag and notification ledger together", testPreferences)
     ] }
@@ -44,6 +45,19 @@ enum CodexResetCalendarTests {
         var value = event(id, type: type)
         value["schedule"] = ["precision": "deadline", "from": "2026-09-14T15:00:00+08:00", "through": "2026-09-14T15:00:00+08:00", "label": "北京时间预计 9月14日 15:00 前"]
         return value
+    }
+
+    static func testExactStart() -> Bool {
+        var item = event()
+        item["schedule"] = ["precision": "exact", "from": "2026-09-12T15:00:00+08:00",
+                            "through": NSNull(), "label": "北京时间 15:00"]
+        let snapshot = feed([item])
+        guard let first = snapshot.events.first, let start = first.schedule?.from else { return false }
+        return first.isUpcoming(now: start.addingTimeInterval(-1))
+            && !first.isUpcoming(now: start)
+            && first.statusText(now: start) == "待确认"
+            && first.timeText(now: start).hasPrefix("预期已过")
+            && snapshot.notificationCandidates(seen: [], now: now).isEmpty
     }
 
     static func confirmed() -> [String: Any] {

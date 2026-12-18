@@ -86,15 +86,14 @@ public enum AntigravitySessionParser {
         processList.split(separator: "\n").compactMap { line in
             let parts = line.split(maxSplits: 2, whereSeparator: { $0 == " " || $0 == "\t" })
             guard parts.count == 3, let pid = Int(parts[0]), parts[1] != "??" else { return nil }
-            let args = parts[2].split(separator: " ").map(String.init)
-            guard !args.isEmpty else { return nil }
-            let launcher = args.prefix(2)
-            guard launcher.contains(where: { URL(fileURLWithPath: $0).lastPathComponent == "agy" }) else {
-                return nil
-            }
-            if args.contains(where: { $0 == "-p" || $0 == "--print" || $0 == "--prompt" || $0.hasPrefix("--prompt=") }) {
-                return nil
-            }
+            let args = parts[2].split(whereSeparator: { $0.isWhitespace })
+            guard let executable = args.first, executable.split(separator: "/").last == "agy" else { return nil }
+            let options = args.dropFirst().map { $0.prefix(while: { $0 != "=" }) }
+            let nonInteractive: Set<Substring> = [
+                "usage", "version", "help", "login", "logout", "auth", "update",
+                "-p", "--print", "--prompt", "-h", "--help", "-v", "--version"
+            ]
+            guard !options.contains(where: nonInteractive.contains) else { return nil }
             return CodexCLIProcess(pid: pid, tty: String(parts[1]))
         }
     }

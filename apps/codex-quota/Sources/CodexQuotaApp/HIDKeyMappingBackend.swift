@@ -12,7 +12,7 @@ protocol HIDKeyMappingBackend: AnyObject {
 }
 
 final class SystemHIDKeyMappingBackend: NSObject, HIDKeyMappingBackend {
-    private let client: IOHIDEventSystemClient
+    private lazy var client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
     private var onEnvironmentChange: (() -> Void)?
     private var isObservingWake = false
     private var hidManager: IOHIDManager?
@@ -20,26 +20,20 @@ final class SystemHIDKeyMappingBackend: NSObject, HIDKeyMappingBackend {
     private var delayedWakeWorkItem: DispatchWorkItem?
     private var isMonitoringDevices = false
 
-    override init() {
-        client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
-        super.init()
-    }
-
     deinit {
         stopMonitoring()
     }
 
     func readMappings() -> [HIDKeyMappingPair]? {
-        guard let raw = IOHIDEventSystemClientCopyProperty(client, kIOHIDUserKeyUsageMapKey as CFString) else {
-            return []
-        }
-        return Self.decodeMappings(raw)
+        Self.decodeMappings(IOHIDEventSystemClientCopyProperty(client, kIOHIDUserKeyUsageMapKey as CFString))
     }
 
     // The system setter replaces the entire table. Reject unrecognized records
     // instead of dropping fields or entries while converting to mapping pairs.
-    static func decodeMappings(_ raw: Any) -> [HIDKeyMappingPair]? {
-        guard let array = raw as? [[String: NSNumber]] else { return nil }
+    static func decodeMappings(_ raw: Any?) -> [HIDKeyMappingPair]? {
+        // NULL can mean a failed read. Only an actual empty array authorizes
+        // installing mappings into an empty table.
+        guard let raw, let array = raw as? [[String: NSNumber]] else { return nil }
         func usage(_ value: NSNumber?) -> UInt64? {
             guard let value, CFGetTypeID(value) == CFNumberGetTypeID(),
                   !CFNumberIsFloatType(value) else { return nil }

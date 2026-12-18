@@ -158,6 +158,13 @@ enum AntigravitySessionTests {
           704 ttys004  agy --print "hello"
           705 ??       /Applications/Antigravity.app/Contents/MacOS/Antigravity
           706 ttys005  agy-helper
+          707 ttys006  vim agy
+          708 ttys007  /usr/local/bin/agy usage --json
+          709 ttys008  agy --help
+          710 ttys009  agy --version
+          711 ttys010  agy --print=summary
+          712 ttys011  /usr/bin/env agy usage
+          713 ttys012  agy login
         """
         let found = AntigravitySessionParser.terminalProcesses(processList: ps)
         let session = AntigravitySessionParser.terminalSession(

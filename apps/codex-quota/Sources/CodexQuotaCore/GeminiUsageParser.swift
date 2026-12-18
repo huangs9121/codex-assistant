@@ -59,23 +59,18 @@ public enum GeminiUsageParser {
                     group["description"] as? String ?? ""
                 ].joined(separator: " ").lowercased()
 
-                if isForeignProviderBucket(groupName) {
+                if !groupName.contains("gemini"), isForeignProviderBucket(groupName) {
                     continue
                 }
 
                 let groupIsGemini = groupName.contains("gemini") || groupName.contains("antigravity")
                 guard let buckets = group["buckets"] as? [[String: Any]] else { continue }
                 for bucket in buckets {
-                    let key = [
-                        group["name"] as? String ?? "",
-                        bucket["id"] as? String ?? "",
-                        bucket["name"] as? String ?? "",
-                        bucket["window"] as? String ?? ""
-                    ].joined(separator: " ")
                     if let candidate = parseBucket(
-                        key: key,
+                        key: (bucket["id"] as? String) ?? (bucket["name"] as? String) ?? "",
                         object: bucket,
                         observedAt: observedAt,
+                        groupName: group["name"] as? String,
                         forceGeminiSpecific: groupIsGemini
                     ) {
                         candidates.append(candidate)
@@ -101,7 +96,8 @@ public enum GeminiUsageParser {
             windowDuration: primary.windowDuration,
             planName: planName,
             planBadgeName: planName,
-            secondaryWindow: fiveHour == nil ? nil : weekly
+            secondaryWindow: fiveHour == nil ? nil : weekly,
+            poolID: primary.poolID
         )
     }
 
@@ -169,7 +165,8 @@ public enum GeminiUsageParser {
             windowDuration: primary.windowDuration,
             planName: planName,
             planBadgeName: planName,
-            secondaryWindow: fiveHour == nil ? nil : weekly
+            secondaryWindow: fiveHour == nil ? nil : weekly,
+            poolID: primary.poolID
         )
     }
 
@@ -210,6 +207,7 @@ public enum GeminiUsageParser {
         key: String,
         object: [String: Any],
         observedAt: Date,
+        groupName: String? = nil,
         forceGeminiSpecific: Bool = false
     ) -> CandidateWindow? {
         if let disabled = object["disabled"] as? Bool, disabled {
@@ -260,7 +258,7 @@ public enum GeminiUsageParser {
         ).map { $0 * 60 }
 
         guard let duration = classifyWindowDuration(
-            label: loweredKey,
+            label: loweredKey + " " + (groupName?.lowercased() ?? ""),
             explicitDuration: explicitDuration,
             resetInSeconds: resetInSeconds ?? resetsAt.map { $0.timeIntervalSince(observedAt) }
         ) else {
@@ -268,8 +266,14 @@ public enum GeminiUsageParser {
         }
 
         let isGemini = forceGeminiSpecific || loweredKey.contains("gemini") || loweredKey.contains("antigravity")
+        // A CLI bucket's id is the map key in statusLine. Only use the CLI
+        // group name for unnamed buckets, so changing sources keeps the baseline.
+        let groupFallback = object["id"] as? String == nil ? groupName : nil
+        let poolID = [groupFallback, key, object["model_group"] as? String, object["model"] as? String]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .joined(separator: "|")
         return CandidateWindow(
-            key: key,
+            key: poolID,
             usedPercent: usedPercent,
             resetsAt: resetsAt,
             windowDuration: duration,
@@ -279,7 +283,6 @@ public enum GeminiUsageParser {
 
     private static func isForeignProviderBucket(_ label: String) -> Bool {
         let foreignMarkers = ["claude", "anthropic", "gpt", "openai", "codex", "sonnet", "opus", "haiku", "o1", "o3", "o4", "3p"]
-        if label.contains("gemini") { return false }
         return foreignMarkers.contains { marker in
             label.range(of: #"(^|[^a-z0-9])"# + marker + #"($|[^a-z0-9])"#, options: .regularExpression) != nil
         }
@@ -339,7 +342,7 @@ public enum GeminiUsageParser {
             switch kind {
             case .fiveHour: return fiveHourDuration
             case .weekly: return weeklyDuration
-            case .generic: break
+            case .generic: return nil
             }
         }
 
@@ -390,7 +393,8 @@ public enum GeminiUsageParser {
         return QuotaWindow(
             usedPercent: tightest.usedPercent,
             resetsAt: tightest.resetsAt,
-            windowDuration: tightest.windowDuration
+            windowDuration: tightest.windowDuration,
+            poolID: tightest.key
         )
     }
 

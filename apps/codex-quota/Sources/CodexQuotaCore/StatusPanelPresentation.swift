@@ -104,6 +104,14 @@ public struct StatusPanelQuotaData: Equatable, Sendable {
 }
 
 public extension StatusPanelQuotaData {
+    /// The compact Codex indicator and its countdown must refer to the same limiting window.
+    var limitingWindow: StatusPanelQuotaWindow? {
+        guard let first = primaryWindow, let second = secondaryWindow else {
+            return primaryWindow ?? secondaryWindow
+        }
+        return second.remainingPercent < first.remainingPercent ? second : first
+    }
+
     /// The outer ring shows the longer (weekly) window; the inner ring shows the
     /// 5-hour window only when both exist.
     var outerRingWindow: StatusPanelQuotaWindow? { secondaryWindow ?? primaryWindow }

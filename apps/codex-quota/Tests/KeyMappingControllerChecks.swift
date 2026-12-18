@@ -8,6 +8,8 @@ private final class FakeHIDKeyMappingBackend: HIDKeyMappingBackend {
     var failReads = false
     var failWrites = false
     private var environmentHandler: (() -> Void)?
+    var monitoring: Bool { environmentHandler != nil }
+    var registrations = 0
 
     init(initial: [HIDKeyMappingPair] = []) {
         self.stored = initial
@@ -24,6 +26,7 @@ private final class FakeHIDKeyMappingBackend: HIDKeyMappingBackend {
     }
 
     func setOnEnvironmentChange(_ handler: (() -> Void)?) {
+        if handler != nil { registrations += 1 }
         environmentHandler = handler
     }
 
@@ -53,6 +56,7 @@ struct KeyMappingControllerChecks {
         defaults.set(Data([1, 2, 3]), forKey: "mouseGestureRules")
         var posted: [CGEvent] = []
         let controller = DoubleCommandTapController(defaults: defaults, eventSink: { posted.append($0) }, hidBackend: fakeHID)
+        check("initializing the controller does not start keyboard monitoring", fakeHID.registrations == 0)
         let migrated = controller.rules
         check("legacy source and target migrate without altering right-click rules",
               migrated.count == 1 && migrated[0].trigger == .modifierTap(keyCodes: [55], tapCount: 2)
@@ -103,12 +107,15 @@ struct KeyMappingControllerChecks {
         let fnRule = KeyMappingRule(trigger: .shortcut(.init(keyCode: 110, flags: 0)), target: .init(keyCode: 63, flags: 0))
         DoubleCommandTapController.saveRules([fnRule], to: defaults); controller.reloadGesture()
         controller.startForTesting()
+        check("starting a valid Menu to Fn mapping enables device monitoring", fakeHID.monitoring)
         check("running Menu to Fn installs HID UserKeyMapping while preserving third-party entries",
               fakeHID.stored == [thirdPartyHID, menuToFnHID] && controller.activeHIDMappings == [menuToFnHID])
         controller.setRecording(true)
+        check("recording suspends keyboard monitoring", !fakeHID.monitoring)
         check("recording temporarily removes owned HID mapping so physical Menu can be recorded",
               fakeHID.stored == [thirdPartyHID] && controller.activeHIDMappings.isEmpty)
         controller.setRecording(false)
+        check("resuming an eligible mapping reopens keyboard monitoring", fakeHID.monitoring && fakeHID.registrations == 2)
         check("ending recording restores owned HID mapping",
               fakeHID.stored == [thirdPartyHID, menuToFnHID] && controller.activeHIDMappings == [menuToFnHID])
         fakeHID.stored = [thirdPartyHID]
@@ -141,6 +148,7 @@ struct KeyMappingControllerChecks {
               && posted[0].flags.isEmpty)
         _ = controller.handle(type: .keyDown, event: event(110, .keyDown))
         posted.removeAll(); controller.stop()
+        check("stopping disables keyboard monitoring", !fakeHID.monitoring)
         check("stopping mapping releases held Fn and clears owned HID mapping",
               posted.count == 1 && posted[0].type == .flagsChanged && posted[0].flags.isEmpty
               && fakeHID.stored == [thirdPartyHID] && controller.activeHIDMappings.isEmpty)
@@ -148,6 +156,7 @@ struct KeyMappingControllerChecks {
         let staleBackend = FakeHIDKeyMappingBackend(initial: [thirdPartyHID, menuToFnHID])
         defaults.set(false, forKey: DoubleCommandTapController.isEnabledDefaultsKey)
         _ = DoubleCommandTapController(defaults: defaults, hidBackend: staleBackend)
+        check("disabled relaunch does not open keyboard devices", staleBackend.registrations == 0)
         check("disabled relaunch cleans up persisted HID mapping left by an unclean exit",
               staleBackend.stored == [thirdPartyHID])
         defaults.set(true, forKey: DoubleCommandTapController.isEnabledDefaultsKey)
@@ -155,6 +164,7 @@ struct KeyMappingControllerChecks {
         DoubleCommandTapController.saveRules([fnTap], to: defaults); controller.reloadGesture(); posted.removeAll()
         _ = controller.handle(type: .flagsChanged, event: event(63, .flagsChanged, .maskSecondaryFn))
         _ = controller.handle(type: .flagsChanged, event: event(63, .flagsChanged))
+        check("switching to gesture rules stops keyboard monitoring", !fakeHID.monitoring)
         check("physical Fn can be used as a source gesture", posted.map(\.type) == [.keyDown, .keyUp])
         let capture = KeyMappingShortcut(keyCode: 0xFFFC, flags: 0)
         check("system action is a valid target but never a physical trigger", capture.isValidTarget && !KeyMappingTrigger.shortcut(capture).isValid)
@@ -174,6 +184,9 @@ struct KeyMappingControllerChecks {
             [sourceKey: -1, destinationKey: 2], [sourceKey: 1, destinationKey: 2.5],
             [sourceKey: NSNumber(value: true), destinationKey: 2]
         ]
+        check("a NULL HID property is unavailable, only an explicit empty table is empty",
+              SystemHIDKeyMappingBackend.decodeMappings(nil) == nil
+              && SystemHIDKeyMappingBackend.decodeMappings([] as [[String: NSNumber]]) == [])
         check("system mapping decoder preserves integer usages and rejects any lossy conversion",
               SystemHIDKeyMappingBackend.decodeMappings([standard]) == [thirdPartyHID]
               && invalid.allSatisfy { SystemHIDKeyMappingBackend.decodeMappings([standard, $0]) == nil })
@@ -192,11 +205,34 @@ struct KeyMappingControllerChecks {
         let idle = FakeHIDKeyMappingBackend(initial: [thirdPartyHID])
         exerciseHID(idle, rules: [chord]) { _ in idle.simulateEnvironmentChange() }
         check("no HID target leaves third-party mappings untouched", idle.writeCount == 0)
+        check("non-HID rules never start keyboard monitoring", idle.registrations == 0)
+        let letterRule = KeyMappingRule(trigger: .shortcut(.init(keyCode: 0, flags: 0)), target: .init(keyCode: 63, flags: 0))
+        let letters = FakeHIDKeyMappingBackend()
+        DoubleCommandTapController.saveRules([letterRule], to: defaults)
+        posted.removeAll()
+        let letterController = DoubleCommandTapController(defaults: defaults, eventSink: { posted.append($0) }, hidBackend: letters)
+        letterController.startForTesting()
+        for flags: CGEventFlags in [[.maskCommand], [.maskShift], [.maskAlternate], [.maskControl]] {
+            _ = letterController.handle(type: .keyDown, event: event(0, .keyDown, flags))
+            _ = letterController.handle(type: .keyUp, event: event(0, .keyUp, flags))
+        }
+        check("A to Fn preserves modified A shortcuts without global HID remapping",
+              letters.writeCount == 0 && letters.registrations == 0 && posted.isEmpty)
+        _ = letterController.handle(type: .keyDown, event: event(0, .keyDown))
+        _ = letterController.handle(type: .keyUp, event: event(0, .keyUp))
+        check("unmodified A still posts the Fn press and release", posted.map(\.type) == [.flagsChanged, .flagsChanged]
+              && posted.map(\.flags) == [.maskSecondaryFn, []])
+        letterController.stop()
         let unreadable = FakeHIDKeyMappingBackend(initial: [thirdPartyHID])
         unreadable.failReads = true
         exerciseHID(unreadable) { subject in
             check("read failures prevent writes and ownership claims", unreadable.writeCount == 0
                   && subject.activeHIDMappings.isEmpty && defaults.data(forKey: ownerKey) == nil)
+            check("failed reads do not start monitoring", unreadable.registrations == 0)
+            unreadable.failReads = false
+            subject.startForTesting()
+            check("a successful retry can start monitoring", unreadable.monitoring
+                  && unreadable.stored == [thirdPartyHID, menuToFnHID])
         }
         let inherited = FakeHIDKeyMappingBackend(initial: [thirdPartyHID, menuToFnHID])
         exerciseHID(inherited) { subject in
@@ -217,17 +253,17 @@ struct KeyMappingControllerChecks {
         check("ambiguous mapping tables are never rewritten", ambiguous.writeCount == 0)
         let f12Rule = KeyMappingRule(trigger: .shortcut(.init(keyCode: 111, flags: 0)), target: .init(keyCode: 63, flags: 0))
         let f12ToFnHID = HIDKeyMappingPair(sourceUsage: 0x7_0000_0045, destinationUsage: menuToFnHID.destinationUsage)
-        let mixed = FakeHIDKeyMappingBackend(initial: [menuToFnHID])
+        let mixed = FakeHIDKeyMappingBackend(initial: [f12ToFnHID])
         exerciseHID(mixed, rules: [fnRule, f12Rule]) { subject in
             let owned = defaults.data(forKey: ownerKey).flatMap { try? JSONDecoder().decode([HIDKeyMappingPair].self, from: $0) }
-            check("only newly installed mappings are persisted as owned", owned == [f12ToFnHID]
-                  && mixed.stored == [menuToFnHID, f12ToFnHID])
+            check("only newly installed mappings are persisted as owned", owned == [menuToFnHID]
+                  && mixed.stored == [f12ToFnHID, menuToFnHID])
             mixed.failReads = true
             subject.setRecording(true)
             check("failed cleanup reads retain ownership for retry", mixed.writeCount == 1 && defaults.data(forKey: ownerKey) != nil)
             mixed.failReads = false
         }
-        check("a later cleanup preserves the identical external mapping", mixed.stored == [menuToFnHID]
+        check("a later cleanup preserves the identical external mapping", mixed.stored == [f12ToFnHID]
               && defaults.data(forKey: ownerKey) == nil)
         let replaced = FakeHIDKeyMappingBackend()
         exerciseHID(replaced) { subject in
@@ -239,6 +275,7 @@ struct KeyMappingControllerChecks {
         let unwritable = FakeHIDKeyMappingBackend(initial: [thirdPartyHID])
         unwritable.failWrites = true
         exerciseHID(unwritable) { subject in
+            check("failed writes do not start monitoring", unwritable.registrations == 0)
             check("failed writes do not claim ownership", subject.activeHIDMappings.isEmpty
                   && defaults.data(forKey: ownerKey) == nil && unwritable.stored == [thirdPartyHID])
         }

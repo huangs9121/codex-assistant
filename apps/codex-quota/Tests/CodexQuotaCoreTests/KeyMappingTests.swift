@@ -69,7 +69,14 @@ enum KeyMappingTests {
             guard let data = try? JSONEncoder().encode(rules) else { return false }
             return (try? JSONDecoder().decode([KeyMappingRule].self, from: data)) == rules
         }),
-        ("HID planner selects unmodified single-key to Fn rules including Menu", {
+        ("only dedicated Menu may use HID, all other shortcuts keep modifier matching", {
+            (UInt16(0)...126).allSatisfy { keyCode in
+                let toFn = KeyMappingRule(trigger: .shortcut(.init(keyCode: keyCode, flags: 0)),
+                                          target: .init(keyCode: 63, flags: 0))
+                return HIDKeyMapping.desiredMappings(for: [toFn]).isEmpty == (keyCode != 110)
+            }
+        }),
+        ("HID planner selects unmodified Menu to Fn", {
             let menuToFn = KeyMappingRule(trigger: .shortcut(.init(keyCode: 110, flags: 0)), target: .init(keyCode: 63, flags: 0))
             let chordToFn = KeyMappingRule(trigger: .shortcut(.init(keyCode: 46, flags: KeyboardShortcut.controlFlag)), target: .init(keyCode: 63, flags: 0))
             let disabled = KeyMappingRule(trigger: .shortcut(.init(keyCode: 111, flags: 0)), target: .init(keyCode: 63, flags: 0), isEnabled: false)

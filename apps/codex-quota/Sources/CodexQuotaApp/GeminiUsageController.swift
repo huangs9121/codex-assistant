@@ -42,9 +42,22 @@ final class GeminiUsageController {
     private static let staleAfter: TimeInterval = 30 * 60
     nonisolated private static let maxSnapshotBytes = 1 * 1_024 * 1_024
 
+    typealias LiveQuery = @Sendable () -> Swift.Result<QuotaSnapshot, Failure>
+    private let snapshotURL: URL
+    private let query: LiveQuery?
     private var lastLive: QuotaSnapshot?
     private var cachedSignature: (path: String, modifiedAt: Date, size: Int)?
     private var cachedStatusLineSnapshot: QuotaSnapshot?
+
+    convenience init() {
+        let url = Self.snapshotFileURL
+        self.init(snapshotURL: url, query: url == Self.managedSnapshotFileURL ? GeminiCLIUsageClient.fetch : nil)
+    }
+
+    init(snapshotURL: URL, query: LiveQuery?) {
+        self.snapshotURL = snapshotURL
+        self.query = query
+    }
 
     nonisolated static func hasTrustedCLI() -> Bool {
         GeminiCLIUsageClient.locate() != nil
@@ -115,10 +128,9 @@ final class GeminiUsageController {
 
     /// Fast, zero-process check for a fresher `statusLine` push file between live CLI polls.
     func checkStatusLineUpdate(now: Date = Date(), completion: @escaping @MainActor (QuotaSnapshot?) -> Void) {
-        let fileURL = Self.snapshotFileURL
+        let fileURL = snapshotURL
         let previousSignature = cachedSignature
         let previousSnapshot = cachedStatusLineSnapshot
-        let lastLiveObservedAt = lastLive?.observedAt
 
         Task { @MainActor [weak self] in
             let loaded = await Task.detached(priority: .utility) {
@@ -129,28 +141,31 @@ final class GeminiUsageController {
                 )
             }.value
             guard let self else { return }
-            guard case let .loaded(snapshot, signature) = loaded else {
+            // A full poll or another push may have completed while reading the file.
+            // The fast path reports only fresh updates, never a replay of stale data.
+            let lastPush = cachedStatusLineSnapshot.flatMap { Self.isFresh($0, at: now) ? $0 : nil }
+            guard case let .loaded(snapshot, signature) = loaded,
+                  Self.isFresh(snapshot, at: now),
+                  snapshot.observedAt > (lastLive?.observedAt ?? .distantPast),
+                  snapshot.observedAt > (lastPush?.observedAt ?? .distantPast)
+            else {
                 completion(nil)
                 return
             }
             cachedSignature = signature
             cachedStatusLineSnapshot = snapshot
-            if let lastLiveObservedAt, snapshot.observedAt <= lastLiveObservedAt {
-                completion(nil)
-                return
-            }
             completion(snapshot)
         }
     }
 
     func check(now: Date = Date(), completion: @escaping @MainActor (Result) -> Void) {
-        let fileURL = Self.snapshotFileURL
-        let hasOverrideFile = fileURL != Self.managedSnapshotFileURL
+        let fileURL = snapshotURL
+        let query = self.query
         let previousSignature = cachedSignature
         let previousStatusLineSnapshot = cachedStatusLineSnapshot
 
         Task { @MainActor [weak self] in
-            if hasOverrideFile {
+            guard let query else {
                 let loaded = await Task.detached(priority: .utility) {
                     Self.loadSnapshot(
                         at: fileURL,
@@ -163,7 +178,7 @@ final class GeminiUsageController {
                 case let .loaded(snapshot, signature):
                     cachedSignature = signature
                     cachedStatusLineSnapshot = snapshot
-                    completion(.snapshot(snapshot, source: .statusLine, stale: Self.isStale(snapshot.observedAt, at: now), liveFailure: nil))
+                    completion(.snapshot(snapshot, source: .statusLine, stale: !Self.isFresh(snapshot, at: now), liveFailure: nil))
                 case .missing:
                     cachedSignature = nil
                     cachedStatusLineSnapshot = nil
@@ -181,7 +196,7 @@ final class GeminiUsageController {
             }
 
             let outcome = await Task.detached(priority: .utility) { () -> (Swift.Result<QuotaSnapshot, Failure>, LoadOutcome) in
-                let live = GeminiCLIUsageClient.fetch()
+                let live = query()
                 let pushed = Self.loadSnapshot(
                     at: fileURL,
                     previousSignature: previousSignature,
@@ -194,22 +209,30 @@ final class GeminiUsageController {
             let checkNow = Date()
             var pushedSnapshot: QuotaSnapshot?
             if case let .loaded(snapshot, signature) = outcome.1 {
-                cachedSignature = signature
-                cachedStatusLineSnapshot = snapshot
-                pushedSnapshot = snapshot
+                if let cached = cachedStatusLineSnapshot, Self.isFresh(cached, at: checkNow),
+                   cached.observedAt > snapshot.observedAt || !Self.isFresh(snapshot, at: checkNow) {
+                    pushedSnapshot = cached
+                } else {
+                    cachedSignature = signature
+                    cachedStatusLineSnapshot = snapshot
+                    pushedSnapshot = snapshot
+                }
             } else {
                 cachedSignature = nil
                 cachedStatusLineSnapshot = nil
             }
 
+            let validPush = pushedSnapshot.flatMap {
+                $0.observedAt <= checkNow && Self.cacheIsCurrent($0, at: checkNow) ? $0 : nil
+            }
             switch outcome.0 {
             case let .success(liveSnapshot):
                 lastLive = liveSnapshot
-                if let pushedSnapshot, pushedSnapshot.observedAt > liveSnapshot.observedAt {
+                if let pushedSnapshot = validPush, pushedSnapshot.observedAt > liveSnapshot.observedAt {
                     completion(.snapshot(
                         pushedSnapshot,
                         source: .statusLine,
-                        stale: Self.isStale(pushedSnapshot.observedAt, at: checkNow),
+                        stale: !Self.isFresh(pushedSnapshot, at: checkNow),
                         liveFailure: nil
                     ))
                 } else {
@@ -217,7 +240,8 @@ final class GeminiUsageController {
                 }
             case let .failure(failure):
                 if failure == .notLoggedIn { lastLive = nil }
-                if let previous = lastLive, Self.cacheIsCurrent(previous, at: checkNow) {
+                if let previous = lastLive, Self.cacheIsCurrent(previous, at: checkNow),
+                   previous.observedAt >= (validPush?.observedAt ?? .distantPast) {
                     completion(.snapshot(
                         previous,
                         source: .lastLive,
@@ -230,7 +254,7 @@ final class GeminiUsageController {
                     completion(.snapshot(
                         pushedSnapshot,
                         source: .statusLine,
-                        stale: Self.isStale(pushedSnapshot.observedAt, at: checkNow),
+                        stale: !Self.isFresh(pushedSnapshot, at: checkNow),
                         liveFailure: failure
                     ))
                     return
@@ -362,7 +386,31 @@ final class GeminiUsageController {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: chainedCommandFileURL.path)
     }
 
+    // The CLI's /statusline command replaces the entry without our backup and
+    // forwarding step. Only the in-app installer can safely migrate a custom entry.
+    static func validateManualBridgeSettings(at url: URL) throws {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        }
+        guard !data.isEmpty else { return }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        guard let current = root["statusLine"], !(current is NSNull) else { return }
+        guard command(in: current).map(isManagedCommand) == true else {
+            throw NSError(
+                domain: "CodexQuota.GeminiBridge",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "已有自定义 statusLine。为保留原设置，请使用「一键配置」。"]
+            )
+        }
+    }
+
     static func ensureBridgeScriptExists() throws {
+        try validateManualBridgeSettings(at: antigravityCLISettingsURL)
         try prepareStorageDirectory()
         try writeBridgeScript()
     }
@@ -426,6 +474,9 @@ final class GeminiUsageController {
         previousSignature: (path: String, modifiedAt: Date, size: Int)?,
         previousSnapshot: QuotaSnapshot?
     ) -> LoadOutcome {
+        // The bridge replaces the file atomically. Re-read its size and timestamp.
+        var url = url
+        url.removeAllCachedResourceValues()
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         guard
             let values = try? url.resourceValues(forKeys: keys),
@@ -460,6 +511,10 @@ final class GeminiUsageController {
     private static func isStale(_ observedAt: Date, at now: Date) -> Bool {
         let age = now.timeIntervalSince(observedAt)
         return age < 0 || age > staleAfter
+    }
+
+    private static func isFresh(_ snapshot: QuotaSnapshot, at now: Date) -> Bool {
+        !isStale(snapshot.observedAt, at: now) && cacheIsCurrent(snapshot, at: now)
     }
 
     private static func cacheIsCurrent(_ snapshot: QuotaSnapshot, at now: Date) -> Bool {

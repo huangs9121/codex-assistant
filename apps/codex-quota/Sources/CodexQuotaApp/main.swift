@@ -228,6 +228,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var isRefreshingGemini = false
     private var isScanningGeminiSessions = false
     private var statusItemSegments: [MultiStatusSegment] = []
+    private var editingGeminiOnIsland = false
+    private var settingsProvider: QuotaProvider {
+        editingGeminiOnIsland ? .gemini : panelModel.selectedQuotaProvider
+    }
     private let nodeScoreWindowController = NodeScoreWindowController()
     private let taskStatusController = TaskStatusController()
     private lazy var panelController = StatusPanelController(
@@ -302,8 +306,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func setPanelDisplayMode(_ mode: PanelDisplayMode, reveal: Bool = true) {
         preferences.panelDisplayMode = mode
         panelModel.displayMode = mode
+        editingGeminiOnIsland = false
         if mode == .island, panelModel.selectedQuotaProvider == .gemini {
             panelModel.selectQuotaProvider(.codex)
+        } else if mode == .menuBar, !preferences.statusBarProviders.contains(panelModel.selectedQuotaProvider),
+                  let first = preferences.statusBarProviders.first {
+            panelModel.selectQuotaProvider(first)
         }
         panelController.close()
         notchController.setEnabled(mode == .island, expand: reveal && mode == .island)
@@ -562,7 +570,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
         actions.setQuotaProvider = { [weak self] index in
             guard let self, QuotaProvider.allCases.indices.contains(index) else { return }
-            panelModel.selectQuotaProvider(QuotaProvider.allCases[index])
+            let target = QuotaProvider.allCases[index]
+            editingGeminiOnIsland = preferences.panelDisplayMode == .island && target == .gemini
+            if editingGeminiOnIsland {
+                quickToolsPanelController.refreshSettings()
+            } else {
+                panelModel.selectQuotaProvider(target)
+            }
         }
         actions.toggleStatusBarProvider = { [weak self] provider in
             self?.toggleStatusBarProvider(provider)
@@ -590,7 +604,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         actions.openNodeScores = { [weak self] in self?.nodeScoreWindowController.show() }
         actions.openResetCalendar = { [weak self] in self?.openResetCalendar() }
         actions.openDisplaySleep = { [weak self] in self?.startDisplaySleep() }
-        actions.refreshQuota = { [weak self] in self?.refreshQuotaManually() }
+        actions.refreshQuota = { [weak self] in
+            guard let self else { return }
+            if editingGeminiOnIsland { refreshGeminiQuota(manual: true) }
+            else { refreshQuotaManually() }
+        }
         actions.quit = { NSApp.terminate(nil) }
         actions.checkUpdates = { [weak self] in self?.checkForUpdatesManually() }
         actions.showOnboarding = { [weak self] in self?.onboardingController.show() }
@@ -606,15 +624,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             state.islandDualIndex = panelModel.islandDual ? 1 : 0
             state.islandDualLeftIndex = panelModel.islandDualLeft == .codex ? 0 : 1
             state.manualSleepEnabled = taskSleepController.isEnabled
-            state.quotaProviderIndex = QuotaProvider.allCases.firstIndex(of: panelModel.selectedQuotaProvider) ?? 0
+            state.quotaProviderIndex = QuotaProvider.allCases.firstIndex(of: settingsProvider) ?? 0
             state.statusBarProviders = preferences.statusBarProviders
             state.batteryStyleIndex = BatteryStyle.allCases.firstIndex(of: preferences.batteryStyle) ?? 0
             state.identityStyleIndex = StatusIdentityMode.allCases.firstIndex(of: preferences.identityMode) ?? 0
             state.showsResetCountdown = preferences.showsResetCountdownInStatusBar
             state.showsResetForecast = preferences.showsResetForecast
             state.manualSleepDetail = taskSleepController.statusDescription
-            state.quotaStatus = panelModel.quotaDetail.isEmpty
-                ? "\(panelModel.selectedQuotaProvider.title) 额度已同步。" : panelModel.quotaDetail
+            let detail = panelModel.quotaDetail(for: settingsProvider)
+            state.quotaStatus = detail.isEmpty ? "\(settingsProvider.title) 额度已同步。" : detail
             let bridgeState = GeminiUsageController.bridgeState()
             state.geminiBridgeConfigured = bridgeState == .configured
             state.geminiBridgeDetail = geminiBridgeDescription(for: bridgeState)
@@ -668,17 +686,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             }
             return
         }
-        if statusItemSegments.count > 1,
-           let event = NSApp.currentEvent,
-           let hitProvider = clickedStatusBarProvider(in: sender, event: event)
-        {
-            if panelController.isShown, panelModel.selectedQuotaProvider != hitProvider {
-                panelModel.selectQuotaProvider(hitProvider)
-                return
-            }
-            if !panelController.isShown, panelModel.selectedQuotaProvider != hitProvider {
-                panelModel.selectQuotaProvider(hitProvider)
-            }
+        let hitProvider = statusItemSegments.count == 1
+            ? statusItemSegments.first?.provider
+            : NSApp.currentEvent.flatMap { clickedStatusBarProvider(in: sender, event: $0) }
+        if let hitProvider, panelModel.selectedQuotaProvider != hitProvider {
+            panelModel.selectQuotaProvider(hitProvider)
+            if panelController.isShown && statusItemSegments.count > 1 { return }
         }
         panelController.toggle(relativeTo: sender)
     }
@@ -700,6 +713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let previous = Set(preferences.statusBarProviders)
         let updated = preferences.toggleStatusBarProvider(provider)
         panelModel.updateStatusBarProviders(updated)
+        guard preferences.panelDisplayMode == .menuBar else {
+            updateStatusPresentation()
+            quickToolsPanelController.refreshSettings()
+            return
+        }
         let added = !previous.contains(provider) && updated.contains(provider)
         if added {
             panelModel.selectQuotaProvider(provider)
@@ -899,17 +917,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let items: [StatusBarProviderItem] = providers.map { provider in
             let snapshot = panelModel.quotaSnapshot(for: provider)
             let data = StatusPanelQuotaData(snapshot: snapshot, now: now)
-            let effectiveReset = data.primaryWindow?.resetsAt ?? snapshot?.resetDate(at: now)
+            let primary = providers.count == 1 && provider == .codex ? data.limitingWindow : data.primaryWindow
             let compactReset = (providers.count == 1 && preferences.showsResetCountdownInStatusBar)
                 ? ResetCountdownFormatter.compactString(
-                    resetsAt: effectiveReset,
+                    resetsAt: primary?.resetsAt,
                     now: now,
                     language: language
                 )
                 : nil
             return StatusBarProviderItem(
                 provider: provider,
-                remainingPercent: data.primaryWindow?.remainingPercent,
+                remainingPercent: primary?.remainingPercent,
                 secondaryRemainingPercent: data.secondaryWindow?.remainingPercent,
                 compactReset: compactReset
             )
@@ -1329,6 +1347,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         refreshTaskStatuses()
         refreshClaudeSessions()
         refreshGeminiSessions()
+        refreshCodexQuota()
+    }
+
+    private func refreshCodexQuota() {
         guard !isRefreshing else {
             return
         }
@@ -1401,7 +1423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func refreshQuotaManually() {
         if preferences.panelDisplayMode == .menuBar { panelModel.traffic.refresh(manual: true) }
-        let activeProviders = Set(preferences.statusBarProviders).union([panelModel.selectedQuotaProvider])
+        let activeProviders = preferences.panelDisplayMode.refreshProviders(
+            menu: preferences.statusBarProviders, selected: panelModel.selectedQuotaProvider, dual: panelModel.islandDual
+        )
         if activeProviders.contains(.claude) {
             refreshClaudeQuota(manual: true)
             refreshClaudeSessions()
@@ -1412,7 +1436,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
         if activeProviders.contains(.codex) {
             lastCodexFallbackRead = nil
-            refresh()
+            refreshTaskStatuses()
+            refreshCodexQuota()
         }
     }
 
@@ -1626,7 +1651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         do {
             try GeminiUsageController.ensureBridgeScriptExists()
         } catch {
-            showAlert(message: "无法创建桥接脚本", informativeText: error.localizedDescription)
+            showAlert(message: "无法复制桥接命令", informativeText: error.localizedDescription)
             return
         }
         let pasteboard = NSPasteboard.general
