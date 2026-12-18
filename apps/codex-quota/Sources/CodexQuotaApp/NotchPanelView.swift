@@ -220,8 +220,8 @@ struct DailyPanelContent: View {
                         .help(model.sleepDetail)
                 }
                 Spacer()
-                Picker(cn ? "额度账户" : "Quota account", selection: Binding(get: { model.selectedQuotaProvider }, set: { model.selectQuotaProvider($0) })) {
-                    ForEach(QuotaProvider.allCases, id: \.self) { Text($0.title).tag($0) }
+                Picker(cn ? "额度账户" : "Quota account", selection: Binding(get: { model.selectedQuotaProvider == .claude ? .claude : .codex }, set: { model.selectQuotaProvider($0) })) {
+                    ForEach([QuotaProvider.codex, .claude], id: \.self) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented).labelsHidden().controlSize(.small).frame(width: 128)
                 NotchSettingsButton(action: actions.settings).frame(width: 60, height: 26).padding(.leading, 8)
@@ -437,6 +437,7 @@ private enum ProviderGlyph {
         let (bundleIDs, name) = switch provider {
         case .codex: (["com.openai.codex", "com.openai.chat"], "chatgptTemplate")
         case .claude: (["com.anthropic.claudefordesktop"], "TrayIconTemplate")
+        case .gemini: ([String](), "")
         }
         for id in bundleIDs {
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id),

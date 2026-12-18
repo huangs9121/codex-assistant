@@ -12,6 +12,7 @@ struct ResetTimeHelp {
     let timeZone: String
     var accessibilityText: String { "\(title)：\(date)，\(timeZone)" }
 
+    @MainActor
     func makeSurface() -> NSView {
         let surface = NSView(frame: NSRect(x: 0, y: 0, width: 224, height: 90))
         surface.wantsLayer = true

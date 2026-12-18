@@ -223,6 +223,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var lastClaudeCheck: Date?
     private var isRefreshingClaude = false
     private var isScanningClaudeSessions = false
+    private let geminiUsageController = GeminiUsageController()
+    private var lastGeminiCheck: Date?
+    private var isRefreshingGemini = false
+    private var isScanningGeminiSessions = false
+    private var statusItemSegments: [MultiStatusSegment] = []
+    private var editingGeminiOnIsland = false
+    private var settingsProvider: QuotaProvider {
+        editingGeminiOnIsland ? .gemini : panelModel.selectedQuotaProvider
+    }
     private let nodeScoreWindowController = NodeScoreWindowController()
     private let taskStatusController = TaskStatusController()
     private lazy var panelController = StatusPanelController(
@@ -266,7 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         onToggleSleep: { [weak self] in
             self?.toggleTaskSleep()
         },
-        onOpenClaudeSession: { [weak self] in self?.openClaudeSession($0) }
+        onOpenClaudeSession: { [weak self] in self?.openClaudeSession($0) },
+        onOpenGeminiSession: { [weak self] in self?.openGeminiSession($0) },
+        onOpenGeminiSettings: { [weak self] in self?.openGeminiQuotaSettings() }
     )
 
     private lazy var notchController: NotchPanelController = NotchPanelController(model: panelModel, text: text, actions: NotchActions(
@@ -295,6 +306,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func setPanelDisplayMode(_ mode: PanelDisplayMode, reveal: Bool = true) {
         preferences.panelDisplayMode = mode
         panelModel.displayMode = mode
+        editingGeminiOnIsland = false
+        if mode == .island, panelModel.selectedQuotaProvider == .gemini {
+            panelModel.selectQuotaProvider(.codex)
+        } else if mode == .menuBar, !preferences.statusBarProviders.contains(panelModel.selectedQuotaProvider),
+                  let first = preferences.statusBarProviders.first {
+            panelModel.selectQuotaProvider(first)
+        }
         panelController.close()
         notchController.setEnabled(mode == .island, expand: reveal && mode == .island)
         statusItem.isVisible = mode == .menuBar
@@ -318,10 +336,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func openTasksApplication() {
         notchController.collapse()
-        let claude = panelModel.selectedQuotaProvider == .claude
-        let bundleID = claude ? "com.anthropic.claudefordesktop" : "com.openai.codex"
+        let bundleID: String
+        let name: String
+        switch panelModel.selectedQuotaProvider {
+        case .codex:
+            bundleID = "com.openai.codex"
+            name = "Codex"
+        case .claude:
+            bundleID = "com.anthropic.claudefordesktop"
+            name = "Claude"
+        case .gemini:
+            bundleID = "com.google.antigravity"
+            name = "Antigravity"
+        }
         guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            let name = claude ? "Claude" : "Codex"
             showAlert(message: language == .simplifiedChinese ? "未找到 \(name) 应用" : "\(name) is not installed")
             return
         }
@@ -340,6 +368,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
+    private func refreshGeminiSessions() {
+        guard panelModel.selectedQuotaProvider == .gemini, !isScanningGeminiSessions else { return }
+        isScanningGeminiSessions = true
+        Task { @MainActor [weak self] in
+            let sessions = await Task.detached(priority: .utility) { AntigravitySessionScanner.scan() }.value
+            guard let self else { return }
+            isScanningGeminiSessions = false
+            panelModel.updateGeminiSessions(sessions)
+        }
+    }
+
     private func openClaudeSession(_ session: ClaudeCodeSession) {
         notchController.collapse()
         let cn = language == .simplifiedChinese
@@ -355,6 +394,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
+    private func openGeminiSession(_ session: AntigravitySession) {
+        notchController.collapse()
+        let cn = language == .simplifiedChinese
+        switch session.origin {
+        case .desktop:
+            guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.antigravity") else {
+                showAlert(message: cn ? "未找到 Antigravity 应用。" : "Antigravity is not installed.")
+                return
+            }
+            NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration())
+        case .terminal(let process):
+            if let tty = process.tty, activateTerminalTab(tty) { return }
+            if activateOwningApplication(for: process) { return }
+            showAlert(message: cn ? "这个 Antigravity CLI 终端会话已结束，或不在“终端”中。" : "This Antigravity CLI terminal session has ended or is not in Terminal.")
+        }
+    }
+
+    private func openGeminiQuotaSettings() {
+        panelModel.selectQuotaProvider(.gemini)
+        notchController.collapse()
+        panelController.close()
+        quickToolsPanelController.show(page: .quota)
+    }
+
     private func confirmClearCompletedClaudeSessions() {
         guard confirmClear(
             title: "清理已完成的 Claude 会话？",
@@ -362,6 +425,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             skipKey: "skipClearClaudeSessionsConfirmation"
         ) else { return }
         panelModel.hideCompletedClaudeSessions()
+    }
+
+    private func confirmClearCompletedGeminiSessions() {
+        guard confirmClear(
+            title: "清理已完成的 Gemini 会话？",
+            detail: "只从趁手的列表中隐藏，不会删除 Antigravity 里的会话记录；重新活跃后会自动恢复显示。",
+            skipKey: "skipClearGeminiSessionsConfirmation"
+        ) else { return }
+        panelModel.hideCompletedGeminiSessions()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -467,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         guard let button = statusItem.button else {
             return
         }
-        button.installButtonHelp(language == .simplifiedChinese ? "查看额度与 Codex 任务" : "View quotas and Codex tasks")
+        button.installButtonHelp(language == .simplifiedChinese ? "查看额度与任务" : "View quotas and tasks")
         button.target = self
         button.action = #selector(handleStatusItemClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -496,7 +568,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             guard let self, desired != taskSleepController.isEnabled else { return }
             toggleTaskSleep()
         }
-        actions.setQuotaProvider = { [weak self] in self?.panelModel.selectQuotaProvider($0 == 0 ? .codex : .claude) }
+        actions.setQuotaProvider = { [weak self] index in
+            guard let self, QuotaProvider.allCases.indices.contains(index) else { return }
+            let target = QuotaProvider.allCases[index]
+            editingGeminiOnIsland = preferences.panelDisplayMode == .island && target == .gemini
+            if editingGeminiOnIsland {
+                refreshGeminiQuota()
+                quickToolsPanelController.refreshSettings()
+            } else {
+                panelModel.selectQuotaProvider(target)
+            }
+        }
+        actions.toggleStatusBarProvider = { [weak self] provider in
+            self?.toggleStatusBarProvider(provider)
+        }
+        actions.rotateStatusBarProviders = { [weak self] in
+            self?.rotateStatusBarProviders()
+        }
+        actions.configureGeminiBridge = { [weak self] in self?.configureGeminiBridge() }
+        actions.removeGeminiBridge = { [weak self] in self?.removeGeminiBridge() }
+        actions.copyGeminiBridgeCommand = { [weak self] in self?.copyGeminiBridgeCommand() }
         actions.setBatteryStyle = { [weak self] index in
             guard let self, BatteryStyle.allCases.indices.contains(index) else { return }
             preferences.batteryStyle = BatteryStyle.allCases[index]; updateStatusPresentation()
@@ -514,11 +605,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         actions.openNodeScores = { [weak self] in self?.nodeScoreWindowController.show() }
         actions.openResetCalendar = { [weak self] in self?.openResetCalendar() }
         actions.openDisplaySleep = { [weak self] in self?.startDisplaySleep() }
-        actions.refreshQuota = { [weak self] in self?.refreshQuotaManually() }
+        actions.refreshQuota = { [weak self] in
+            guard let self else { return }
+            if editingGeminiOnIsland { refreshGeminiQuota(manual: true) }
+            else { refreshQuotaManually() }
+        }
         actions.quit = { NSApp.terminate(nil) }
         actions.checkUpdates = { [weak self] in self?.checkForUpdatesManually() }
         actions.showOnboarding = { [weak self] in self?.onboardingController.show() }
-        actions.onClose = { [weak self] in self?.onboardingController.resumeAfterSettings() }
+        actions.onClose = { [weak self] in
+            self?.editingGeminiOnIsland = false
+            self?.onboardingController.resumeAfterSettings()
+        }
         quickToolsPanelController.configureSettings(stateProvider: { [weak self] in
             guard let self else { return .init() }
             var state = QuickToolsPanelController.SettingsState()
@@ -530,14 +628,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             state.islandDualIndex = panelModel.islandDual ? 1 : 0
             state.islandDualLeftIndex = panelModel.islandDualLeft == .codex ? 0 : 1
             state.manualSleepEnabled = taskSleepController.isEnabled
-            state.quotaProviderIndex = panelModel.selectedQuotaProvider == .codex ? 0 : 1
+            state.quotaProviderIndex = QuotaProvider.allCases.firstIndex(of: settingsProvider) ?? 0
+            state.statusBarProviders = preferences.statusBarProviders
             state.batteryStyleIndex = BatteryStyle.allCases.firstIndex(of: preferences.batteryStyle) ?? 0
             state.identityStyleIndex = StatusIdentityMode.allCases.firstIndex(of: preferences.identityMode) ?? 0
             state.showsResetCountdown = preferences.showsResetCountdownInStatusBar
             state.showsResetForecast = preferences.showsResetForecast
             state.manualSleepDetail = taskSleepController.statusDescription
-            state.quotaStatus = panelModel.quotaDetail.isEmpty
-                ? "\(panelModel.selectedQuotaProvider.title) 额度已同步。" : panelModel.quotaDetail
+            let detail = panelModel.quotaDetail(for: settingsProvider)
+            state.quotaStatus = detail.isEmpty ? "\(settingsProvider.title) 额度已同步。" : detail
+            let bridgeState = GeminiUsageController.bridgeState()
+            state.geminiBridgeConfigured = bridgeState == .configured
+            state.geminiBridgeDetail = geminiBridgeDescription(for: bridgeState)
             state.launchAtLoginDetail = launchAtLoginController.state == .requiresApproval ? "请在系统登录项中允许趁手启动。" : "登录 Mac 后自动运行趁手。"
             state.version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.5"
             return state
@@ -553,8 +655,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             self?.updateStatusPresentation()
             self?.quickToolsPanelController.refreshSettings()
             self?.refreshClaudeSessions()
+            self?.refreshGeminiSessions()
+            if self?.panelModel.selectedQuotaProvider == .claude { self?.refreshClaudeQuota() }
+            if self?.panelModel.selectedQuotaProvider == .gemini { self?.refreshGeminiQuota() }
         }
         panelModel.onRefreshQuota = { [weak self] in self?.refreshQuotaManually() }
+        panelModel.onToggleStatusBarProvider = { [weak self] provider in
+            self?.toggleStatusBarProvider(provider)
+        }
+        panelModel.onRotateStatusBarProviders = { [weak self] in
+            self?.rotateStatusBarProviders()
+        }
+        panelModel.updateStatusBarProviders(preferences.statusBarProviders)
         let appMenu = NSMenu()
         let root = NSMenuItem(); appMenu.addItem(root)
         root.submenu = settingsMenu
@@ -578,7 +690,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             }
             return
         }
+        let hitProvider = statusItemSegments.count == 1
+            ? statusItemSegments.first?.provider
+            : NSApp.currentEvent.flatMap { clickedStatusBarProvider(in: sender, event: $0) }
+        if let hitProvider, panelModel.selectedQuotaProvider != hitProvider {
+            panelModel.selectQuotaProvider(hitProvider)
+            if panelController.isShown && statusItemSegments.count > 1 { return }
+        }
         panelController.toggle(relativeTo: sender)
+    }
+
+    private func clickedStatusBarProvider(in button: NSStatusBarButton, event: NSEvent) -> QuotaProvider? {
+        guard let imageSize = button.image?.size, imageSize.width > 0, imageSize.height > 0 else { return nil }
+        let point = button.convert(event.locationInWindow, from: nil)
+        let imageOriginX = (button.bounds.width - imageSize.width) / 2
+        let imageOriginY = (button.bounds.height - imageSize.height) / 2
+        let clampedX = min(max(point.x - imageOriginX, 0), imageSize.width)
+        let rawY = button.isFlipped ? point.y : (button.bounds.height - point.y)
+        let clampedY = min(max(rawY - imageOriginY, 0), imageSize.height)
+        let imagePoint = CGPoint(x: clampedX, y: clampedY)
+        return statusItemSegments.first(where: { $0.contains(imagePoint) })?.provider
+            ?? statusItemSegments.first(where: { $0.contains(clampedX) })?.provider
+    }
+
+    private func toggleStatusBarProvider(_ provider: QuotaProvider) {
+        let previous = Set(preferences.statusBarProviders)
+        let updated = preferences.toggleStatusBarProvider(provider)
+        panelModel.updateStatusBarProviders(updated)
+        guard preferences.panelDisplayMode == .menuBar else {
+            updateStatusPresentation()
+            quickToolsPanelController.refreshSettings()
+            return
+        }
+        let added = !previous.contains(provider) && updated.contains(provider)
+        if added {
+            panelModel.selectQuotaProvider(provider)
+        } else if !updated.contains(panelModel.selectedQuotaProvider), let first = updated.first {
+            panelModel.selectQuotaProvider(first)
+        }
+        if updated.contains(.claude) { refreshClaudeQuota(manual: added && provider == .claude) }
+        if updated.contains(.gemini) {
+            refreshGeminiQuota(manual: added && provider == .gemini)
+            if panelModel.selectedQuotaProvider == .gemini { refreshGeminiSessions() }
+        }
+        if added, provider == .codex {
+            lastCodexFallbackRead = nil
+            refresh()
+        }
+        updateStatusPresentation()
+        quickToolsPanelController.refreshSettings()
+    }
+
+    private func rotateStatusBarProviders() {
+        let updated = preferences.rotateStatusBarProviders()
+        panelModel.updateStatusBarProviders(updated)
+        updateStatusPresentation()
+        quickToolsPanelController.refreshSettings()
     }
 
     private func showSettingsMenu(relativeTo view: NSView) {
@@ -591,7 +758,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         setPanelDisplayMode(PanelDisplayMode.allCases[sender.tag])
     }
     @objc private func openResetCalendar() { NSWorkspace.shared.open(CodexResetFeed.calendarURL) }
-    @objc private func openResetSource() { NSWorkspace.shared.open(URL(string: "https://x.com/thsottiaux")!) }
     @objc private func openNodeScores() { notchController.collapse(); panelController.close(); nodeScoreWindowController.show() }
     @objc private func startDisplaySleep() {
         notchController.collapse(); panelController.close()
@@ -751,32 +917,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
 
     private func updateStatusPresentation() {
         let now = Date()
-        let selectedSnapshot = panelModel.snapshot
-        let effectiveReset = selectedSnapshot?.resetDate(at: now)
-        let compactReset = preferences.showsResetCountdownInStatusBar
-            ? ResetCountdownFormatter.compactString(
-                resetsAt: effectiveReset,
-                now: now,
-                language: language
+        let providers = preferences.statusBarProviders
+        let items: [StatusBarProviderItem] = providers.map { provider in
+            let snapshot = panelModel.quotaSnapshot(for: provider)
+            let data = StatusPanelQuotaData(snapshot: snapshot, now: now)
+            let primary = providers.count == 1 && provider == .codex ? data.limitingWindow : data.primaryWindow
+            let compactReset = (providers.count == 1 && preferences.showsResetCountdownInStatusBar)
+                ? ResetCountdownFormatter.compactString(
+                    resetsAt: primary?.resetsAt,
+                    now: now,
+                    language: language
+                )
+                : nil
+            return StatusBarProviderItem(
+                provider: provider,
+                remainingPercent: primary?.remainingPercent,
+                secondaryRemainingPercent: data.secondaryWindow?.remainingPercent,
+                compactReset: compactReset
             )
-            : nil
-        let presentation = renderer.presentation(
+        }
+        let presentation = renderer.multiPresentation(
+            items: items,
             style: preferences.batteryStyle,
-            remainingPercent: selectedSnapshot?.remainingPercent(at: now),
             identityMode: preferences.identityMode,
-            compactReset: compactReset,
-            provider: panelModel.selectedQuotaProvider,
             language: language
         )
+        statusItemSegments = presentation.segments
         statusItem.button?.image = presentation.image
         statusItem.button?.title = ""
         statusItem.button?.imagePosition = .imageOnly
-        statusItem.button?.setAccessibilityLabel(
-            presentation.accessibilityLabel
-                + text.accessibilityStyle(
-                    preferences.batteryStyle.menuTitle(language: language)
-                )
-        )
+        let styleSuffix = providers.count == 1
+            ? text.accessibilityStyle(preferences.batteryStyle.menuTitle(language: language))
+            : ""
+        statusItem.button?.setAccessibilityLabel(presentation.accessibilityLabel + styleSuffix)
     }
 
     @objc private func selectBatteryStyle(_ sender: NSButton) {
@@ -969,6 +1142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                         mouseGestureController.isRunning,
                         doubleCommandTapController.isRunning)
         refreshAccessibilityControllers()
+        if panelController.isShown { panelModel.traffic.refresh() }
         // Fast completion detection is needed only while holding a sleep assertion.
         // Otherwise, task scans retain the normal 15-second refresh cadence.
         if displaySleepController.isActive {
@@ -1170,10 +1344,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func refresh() {
+        if preferences.panelDisplayMode == .menuBar { panelModel.traffic.refresh() }
         refreshClaudeQuota()
+        refreshGeminiQuota()
         panelModel.tick()
         refreshTaskStatuses()
         refreshClaudeSessions()
+        refreshGeminiSessions()
+        refreshCodexQuota()
+    }
+
+    private func refreshCodexQuota() {
         guard !isRefreshing else {
             return
         }
@@ -1245,19 +1426,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func refreshQuotaManually() {
-        if panelModel.selectedQuotaProvider == .claude {
+        if preferences.panelDisplayMode == .menuBar { panelModel.traffic.refresh(manual: true) }
+        let activeProviders = preferences.panelDisplayMode.refreshProviders(
+            menu: preferences.statusBarProviders, selected: panelModel.selectedQuotaProvider, dual: panelModel.islandDual
+        )
+        if activeProviders.contains(.claude) {
             refreshClaudeQuota(manual: true)
-        } else {
+            refreshClaudeSessions()
+        }
+        if activeProviders.contains(.gemini) {
+            refreshGeminiQuota(manual: true)
+            refreshGeminiSessions()
+        }
+        if activeProviders.contains(.codex) {
             lastCodexFallbackRead = nil
-            refresh()
+            refreshTaskStatuses()
+            refreshCodexQuota()
         }
     }
 
     private func refreshClaudeQuota(manual: Bool = false) {
         guard !isRefreshingClaude else { return }
         // Each check starts the official Claude Code CLI, so keep background checks sparse:
-        // every 5 minutes while Claude is shown (selected, or on the dual island), otherwise every 15 minutes.
+        // every 5 minutes while Claude is shown (selected, on the menu bar, or on the dual island), otherwise every 15 minutes.
         let claudeShown = panelModel.selectedQuotaProvider == .claude
+            || (preferences.panelDisplayMode == .menuBar && preferences.statusBarProviders.contains(.claude))
             || (preferences.panelDisplayMode == .island && panelModel.islandDual)
         let interval: TimeInterval = claudeShown ? 300 : 900
         if !manual, let lastClaudeCheck, Date().timeIntervalSince(lastClaudeCheck) < interval { return }
@@ -1317,6 +1510,182 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
+    private func refreshGeminiQuota(manual: Bool = false) {
+        guard !isRefreshingGemini else { return }
+        let geminiShown = panelModel.selectedQuotaProvider == .gemini
+            || (editingGeminiOnIsland && quickToolsPanelController.isQuotaPageVisible)
+            || (preferences.panelDisplayMode == .menuBar && preferences.statusBarProviders.contains(.gemini))
+        if !manual, !geminiShown { return }
+        // Keep background CLI checks sparse (every 3 minutes while Gemini is shown);
+        // between polls, pick up any fresher statusLine push file at zero process cost.
+        let interval: TimeInterval = 180
+        if !manual, let lastGeminiCheck, Date().timeIntervalSince(lastGeminiCheck) < interval {
+            geminiUsageController.checkStatusLineUpdate { [weak self] pushed in
+                guard let self, let pushed else { return }
+                handleGeminiResetNotification(pushed)
+                panelModel.updateGemini(snapshot: pushed, status: "", detail: "", stale: false, needsBridgeSetup: false)
+                updateStatusPresentation()
+                quickToolsPanelController.refreshSettings()
+            }
+            return
+        }
+        isRefreshingGemini = true
+        lastGeminiCheck = Date()
+        geminiUsageController.check { [weak self] result in
+            guard let self else { return }
+            isRefreshingGemini = false
+            switch result {
+            case let .snapshot(snapshot, source, stale, failure):
+                let reason = failure.map { " " + geminiFailureDetail($0) } ?? ""
+                switch source {
+                case .live:
+                    handleGeminiResetNotification(snapshot)
+                    panelModel.updateGemini(snapshot: snapshot, status: "", detail: "", stale: false, needsBridgeSetup: false)
+                case .lastLive:
+                    let status = "实时更新失败，显示上次读取的数据"
+                    panelModel.updateGemini(
+                        snapshot: snapshot,
+                        status: status,
+                        detail: status + "。" + reason,
+                        stale: stale,
+                        needsBridgeSetup: false
+                    )
+                case .statusLine:
+                    if stale {
+                        let status = "Antigravity CLI 状态记录已失效"
+                        let detail = "这份记录无法反映当前额度，请刷新或重新运行 agy。" + reason
+                        panelModel.updateGemini(snapshot: snapshot, status: status, detail: detail, stale: true, needsBridgeSetup: false)
+                    } else {
+                        handleGeminiResetNotification(snapshot)
+                        panelModel.updateGemini(snapshot: snapshot, status: "", detail: "", stale: false, needsBridgeSetup: false)
+                    }
+                }
+            case let .unavailable(failure):
+                let status = geminiFailureMessage(failure)
+                let detail = geminiFailureDetail(failure)
+                panelModel.updateGemini(
+                    snapshot: nil,
+                    status: status,
+                    detail: detail,
+                    stale: false,
+                    needsBridgeSetup: failure == .bridgeNotConfigured
+                )
+            }
+            updateStatusPresentation()
+            quickToolsPanelController.refreshSettings()
+        }
+    }
+
+    private func geminiFailureMessage(_ failure: GeminiUsageController.Failure) -> String {
+        switch failure {
+        case .cliMissing:
+            "未找到官方 Antigravity CLI（agy）"
+        case .notLoggedIn:
+            "Antigravity CLI 未登录，请运行 agy login 后刷新"
+        case .noUsageWindows:
+            "Antigravity CLI 未返回 Gemini 额度窗口"
+        case .timedOut:
+            "Antigravity CLI 响应超时，稍后自动重试"
+        case .launchFailed:
+            "无法启动 Antigravity CLI，稍后自动重试"
+        case .bridgeNotConfigured:
+            "尚未接入 Antigravity CLI 状态桥接"
+        case .waitingForTelemetry:
+            "等待 Antigravity CLI 推送额度…"
+        case .unreadableSnapshot:
+            "收到的 Gemini 额度数据无法识别"
+        }
+    }
+
+    private func geminiFailureDetail(_ failure: GeminiUsageController.Failure) -> String {
+        switch failure {
+        case .cliMissing:
+            "未在 ~/.gemini/bin/agy 等标准路径检测到 Google 官方签名的 Antigravity CLI；安装并登录 agy 后即可自动实时读取 5 小时与每周额度。"
+        case .notLoggedIn:
+            "请在终端执行 ~/.gemini/bin/agy login 完成登录，然后点击刷新。"
+        case .noUsageWindows:
+            "agy usage 未返回可用的 Gemini 5 小时或每周额度，请确认账号权限后重试。"
+        case .timedOut:
+            "调用 agy usage --json 超过 25 秒未返回，请检查网络连接后重试。"
+        case .launchFailed:
+            "启动官方 agy 进程失败，请检查文件权限后重试。"
+        case .bridgeNotConfigured:
+            "通过 Antigravity CLI（agy）官方 statusLine 协议接收 5 小时和每周额度，可在「设置 → 额度」一键配置桥接。"
+        case .waitingForTelemetry:
+            "已配置 ~/.gemini/antigravity-cli/settings.json 桥接；在终端运行 agy 后将自动写入 5 小时和每周额度快照。"
+        case .unreadableSnapshot:
+            "请确认 agy 版本支持官方 usage / statusLine JSON 协议，或稍后重试。"
+        }
+    }
+
+    private func geminiBridgeDescription(for state: GeminiUsageController.BridgeState) -> String {
+        let cliHint = GeminiUsageController.hasTrustedCLI()
+            ? "已检测到官方 agy CLI，可直接实时拉取额度；"
+            : ""
+        switch state {
+        case .configured:
+            return cliHint + "statusLine 桥接已接入 ~/.gemini/antigravity-cli/settings.json，使用终端 agy 时可即时补充同步。"
+        case .notConfigured:
+            return cliHint + "（可选）点击一键配置写入官方 statusLine 桥接脚本，在终端使用 agy 时自动补充同步额度。"
+        case let .customStatusLine(command):
+            return cliHint + "检测到已有自定义 statusLine（\(command)）。点击一键配置会自动串联转发，不覆盖你原有的状态栏输出。"
+        }
+    }
+
+    private func configureGeminiBridge() {
+        do {
+            _ = try GeminiUsageController.installStatusLineBridge()
+            refreshGeminiQuota(manual: true)
+            quickToolsPanelController.refreshSettings()
+        } catch {
+            showAlert(message: "无法配置 Antigravity CLI 桥接", informativeText: error.localizedDescription)
+        }
+    }
+
+    private func removeGeminiBridge() {
+        do {
+            _ = try GeminiUsageController.removeStatusLineBridge()
+            refreshGeminiQuota(manual: true)
+            quickToolsPanelController.refreshSettings()
+        } catch {
+            showAlert(message: "无法移除 Antigravity CLI 桥接", informativeText: error.localizedDescription)
+        }
+    }
+
+    private func copyGeminiBridgeCommand() {
+        do {
+            try GeminiUsageController.ensureBridgeScriptExists()
+        } catch {
+            showAlert(message: "无法复制桥接命令", informativeText: error.localizedDescription)
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(GeminiUsageController.manualSlashCommand, forType: .string)
+        showAlert(
+            message: "已复制 statusLine 配置命令",
+            informativeText: "可在 agy 交互终端粘贴执行：\n\(GeminiUsageController.manualSlashCommand)"
+        )
+    }
+
+    private func handleGeminiResetNotification(_ snapshot: QuotaSnapshot) {
+        let key = "geminiQuotaResetNotificationState"
+        let old = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(QuotaResetNotificationState.self, from: $0) }
+        let detection = QuotaResetDetector.evaluate(snapshot, state: old)
+        if let data = try? JSONEncoder().encode(detection.state) { UserDefaults.standard.set(data, forKey: key) }
+        guard let start = detection.cycleStartToNotify else { return }
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Gemini 额度已重置"
+            content.body = "新的额度周期已开始，可继续使用 Gemini。"
+            content.sound = .default
+            try? await center.add(UNNotificationRequest(identifier: "gemini-quota-reset-\(Int(start.timeIntervalSince1970))", content: content, trigger: nil))
+        }
+    }
+
     private func refreshTaskStatuses() {
         taskStatusController.check { [weak self] result in
             guard let self else {
@@ -1340,9 +1709,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func confirmClearCompletedTasks() {
-        if panelModel.selectedQuotaProvider == .claude {
+        switch panelModel.selectedQuotaProvider {
+        case .claude:
             confirmClearCompletedClaudeSessions()
             return
+        case .gemini:
+            confirmClearCompletedGeminiSessions()
+            return
+        case .codex:
+            break
         }
         guard confirmClear(
             title: "清理已完成的任务？",
@@ -1576,22 +1951,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func activateOwningApplication(for process: CodexCLIProcess) -> Bool {
         var currentPID = process.pid
         for _ in 0..<4 {
-            guard let output = processOutput("/bin/ps", ["-o", "ppid=", "-p", String(currentPID)]), let parent = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)), parent > 1 else { return false }
+            guard let output = TaskStatusController.processOutput("/bin/ps", ["-o", "ppid=", "-p", String(currentPID)]), let parent = Int(output.trimmingCharacters(in: .whitespacesAndNewlines)), parent > 1 else { return false }
             currentPID = parent
             if let application = NSRunningApplication(processIdentifier: pid_t(currentPID)) {
                 return application.activate(options: [.activateIgnoringOtherApps])
             }
         }
         return false
-    }
-
-    private func processOutput(_ executable: String, _ arguments: [String]) -> String? {
-        let process = Process(); let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable); process.arguments = arguments
-        process.standardOutput = pipe; process.standardError = Pipe()
-        do { try process.run(); process.waitUntilExit() } catch { return nil }
-        guard process.terminationStatus == 0 else { return nil }
-        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     }
 
     private func openCodexThread(
@@ -1694,6 +2060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 markResetNoticeSeen(key)
                 return
             }
+            guard event.status == .confirmed || event.isUpcoming(now: Date()) else { return }
             let content = UNMutableNotificationContent()
             content.title = event.kindText(language: text.language) + " · " + event.statusText(language: text.language)
             content.body = event.detailText(language: text.language)

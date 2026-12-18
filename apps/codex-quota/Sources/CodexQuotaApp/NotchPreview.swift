@@ -53,6 +53,7 @@ final class NotchPreview {
             }
         }
         if state.hasPrefix("claude") { applyClaudeFixture(state) }
+        if state == "multi-panel" || state == "triple-panel" { applyMultiPanelFixture(triple: state == "triple-panel") }
         // The preview has its own defaults suite, so set the island layout explicitly every run.
         model.setIslandDual(CommandLine.arguments.contains("--dual"))
         model.setIslandDualLeft(CommandLine.arguments.contains("--claude-left") ? .claude : .codex)
@@ -119,6 +120,55 @@ final class NotchPreview {
             sample("3", "整理 1.4.6 发布说明", 120, .completed),
             sample("4", "检查自动更新链路", 26 * 60, .completed)
         ])
+    }
+
+    private func applyMultiPanelFixture(triple: Bool) {
+        model.update(snapshot: QuotaSnapshot(
+            remainingPercent: 82,
+            observedAt: date,
+            resetsAt: date.addingTimeInterval(2 * 3_600 + 18 * 60),
+            windowDuration: 5 * 3_600,
+            planName: "Pro",
+            planBadgeName: "Pro 20X",
+            secondaryWindow: QuotaWindow(
+                usedPercent: 36,
+                resetsAt: date.addingTimeInterval(4 * 86_400 + 11 * 3_600),
+                windowDuration: 7 * 86_400
+            )
+        ))
+        model.updateGemini(
+            snapshot: QuotaSnapshot(
+                remainingPercent: 68,
+                observedAt: date,
+                resetsAt: date.addingTimeInterval(3 * 3_600 + 42 * 60),
+                windowDuration: 5 * 3_600,
+                planName: "AI Pro",
+                planBadgeName: "AI Pro",
+                secondaryWindow: QuotaWindow(
+                    usedPercent: 9,
+                    resetsAt: date.addingTimeInterval(5 * 86_400 + 6 * 3_600),
+                    windowDuration: 7 * 86_400
+                )
+            ),
+            status: ""
+        )
+        model.updateClaude(
+            snapshot: QuotaSnapshot(
+                remainingPercent: 14,
+                observedAt: date,
+                resetsAt: date.addingTimeInterval(1 * 3_600 + 5 * 60),
+                windowDuration: 5 * 3_600,
+                planName: "Max",
+                planBadgeName: "Max 5X",
+                secondaryWindow: QuotaWindow(
+                    usedPercent: 28,
+                    resetsAt: date.addingTimeInterval(3 * 86_400 + 19 * 3_600),
+                    windowDuration: 7 * 86_400
+                )
+            ),
+            status: ""
+        )
+        model.updateStatusBarProviders(triple ? [.codex, .gemini, .claude] : [.codex, .gemini])
     }
 
     func show() { controller.setEnabled(true, expand: true); controller.keepPreviewVisible(); model.tick(at: date) }

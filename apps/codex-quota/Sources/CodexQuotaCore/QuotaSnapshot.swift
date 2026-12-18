@@ -3,23 +3,33 @@ import Foundation
 public enum QuotaProvider: String, CaseIterable, Sendable {
     case codex
     case claude
+    case gemini
 
-    public var title: String { self == .codex ? "Codex" : "Claude" }
+    public var title: String {
+        switch self {
+        case .codex: "Codex"
+        case .claude: "Claude"
+        case .gemini: "Gemini"
+        }
+    }
 }
 
 public struct QuotaWindow: Equatable, Sendable {
     public let usedPercent: Double
     public let resetsAt: Date?
     public let windowDuration: TimeInterval?
+    let poolID: String?
 
     public init(
         usedPercent: Double,
         resetsAt: Date? = nil,
-        windowDuration: TimeInterval? = nil
+        windowDuration: TimeInterval? = nil,
+        poolID: String? = nil
     ) {
         self.usedPercent = usedPercent
         self.resetsAt = resetsAt
         self.windowDuration = windowDuration
+        self.poolID = poolID
     }
 
     public func remainingPercent(at date: Date) -> Int {
@@ -38,6 +48,7 @@ public struct QuotaSnapshot: Equatable, Sendable {
     public let planName: String?
     public let planBadgeName: String?
     public let secondaryWindow: QuotaWindow?
+    let poolID: String?
 
     public init(
         remainingPercent: Int,
@@ -46,7 +57,8 @@ public struct QuotaSnapshot: Equatable, Sendable {
         windowDuration: TimeInterval? = nil,
         planName: String? = nil,
         planBadgeName: String? = nil,
-        secondaryWindow: QuotaWindow? = nil
+        secondaryWindow: QuotaWindow? = nil,
+        poolID: String? = nil
     ) {
         self.remainingPercent = remainingPercent
         self.observedAt = observedAt
@@ -55,6 +67,7 @@ public struct QuotaSnapshot: Equatable, Sendable {
         self.planName = planName
         self.planBadgeName = planBadgeName
         self.secondaryWindow = secondaryWindow
+        self.poolID = poolID
     }
 
     public func remainingPercent(at date: Date) -> Int {

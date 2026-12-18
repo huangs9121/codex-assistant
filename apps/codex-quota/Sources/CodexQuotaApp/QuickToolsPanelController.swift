@@ -1,4 +1,5 @@
 import AppKit
+import CodexQuotaCore
 import CodexQuotaUI
 import SwiftUI
 
@@ -128,7 +129,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         var manualSleepEnabled = false
         var manualSleepDetail = "合盖后继续运行，直到手动关闭或退出趁手。"
         var quotaProviderIndex = 0
+        var statusBarProviders: [QuotaProvider] = [.codex]
         var quotaStatus = ""
+        var geminiBridgeConfigured = false
+        var geminiBridgeDetail = ""
         var batteryStyleIndex = 0
         var identityStyleIndex = 0
         var showsResetCountdown = true
@@ -144,6 +148,11 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         var setIslandDualLeft: (Int) -> Void = { _ in }
         var setManualSleep: (Bool) -> Void = { _ in }
         var setQuotaProvider: (Int) -> Void = { _ in }
+        var toggleStatusBarProvider: (QuotaProvider) -> Void = { _ in }
+        var rotateStatusBarProviders: () -> Void = {}
+        var configureGeminiBridge: () -> Void = {}
+        var removeGeminiBridge: () -> Void = {}
+        var copyGeminiBridgeCommand: () -> Void = {}
         var setBatteryStyle: (Int) -> Void = { _ in }
         var setIdentityStyle: (Int) -> Void = { _ in }
         var setResetCountdown: (Bool) -> Void = { _ in }
@@ -219,6 +228,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         self.actions = actions
         renderedState = nil
         if panel.isVisible { refreshActivePage() }
+    }
+
+    var isQuotaPageVisible: Bool {
+        activePage == .quota && panel.isVisible && !panel.isMiniaturized
     }
 
     func refreshSettings() {
@@ -681,13 +694,16 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         case .quota:
             addGroupHeading("额度显示", to: stack)
             let card = makeCard()
-            card.addArrangedSubview(makeRow("额度来源", detail: "在同一页配置 Codex 与 Claude 额度。", symbol: "chart.pie",
-                accessory: makeSegments(["Codex", "Claude"], selected: state.quotaProviderIndex, tag: 2, action: #selector(changeSegment(_:)))))
+            card.addArrangedSubview(makeRow("额度来源", detail: "在同一页配置 Codex、Claude 与 Gemini 额度。", symbol: "chart.pie",
+                accessory: makeSegments(["Codex", "Claude", "Gemini"], selected: state.quotaProviderIndex, tag: 2, action: #selector(changeSegment(_:)))))
+            card.addArrangedSubview(makeSeparator())
+            card.addArrangedSubview(makeRow("顶部菜单栏显示", detail: "支持同时勾选多个服务。多选采用双行超紧凑布局，点击上/下半区可直接聚焦对应平台。", symbol: "menubar.rectangle",
+                accessory: makeStatusBarProviderCheckboxes(state.statusBarProviders)))
             card.addArrangedSubview(makeSeparator())
             card.addArrangedSubview(makeRow("当前状态", detail: state.quotaStatus, symbol: "arrow.clockwise",
                 accessory: makeActionButton("刷新", action: #selector(refreshQuota))))
             card.addArrangedSubview(makeSeparator())
-            card.addArrangedSubview(makeRow("显示重置倒计时", detail: "在菜单栏显示当前额度窗口的重置倒计时。", symbol: "calendar",
+            card.addArrangedSubview(makeRow("显示重置倒计时", detail: "单选模式下在菜单栏显示当前额度窗口的重置倒计时。", symbol: "calendar",
                 accessory: makeSwitch(state.showsResetCountdown, label: "显示重置倒计时", tag: 2, action: #selector(changeSwitch(_:)))))
             if state.quotaProviderIndex == 0 {
                 card.addArrangedSubview(makeSeparator())
@@ -701,6 +717,21 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
                 calendar.addArrangedSubview(makeRow("重置日历 · AIHOT", detail: "查看 Codex 重置公告日历。", symbol: "calendar",
                     accessory: makeActionButton("打开日历", action: #selector(openResetCalendar))))
                 stack.addArrangedSubview(calendar)
+            } else if state.quotaProviderIndex == 2 {
+                addGroupHeading("Antigravity 同步", to: stack)
+                let bridge = makeCard()
+                let buttons = NSStackView(views: [
+                    makeActionButton("复制命令", action: #selector(copyGeminiBridgeCommand)),
+                    makeActionButton(
+                        state.geminiBridgeConfigured ? "移除桥接" : "一键配置",
+                        action: state.geminiBridgeConfigured ? #selector(removeGeminiBridge) : #selector(configureGeminiBridge)
+                    )
+                ])
+                buttons.orientation = .horizontal
+                buttons.spacing = 6
+                bridge.addArrangedSubview(makeRow("Antigravity CLI 桥接", detail: state.geminiBridgeDetail, symbol: "terminal",
+                    accessory: buttons))
+                stack.addArrangedSubview(bridge)
             }
         case .appearance:
             addGroupHeading("状态栏外观", to: stack)
@@ -866,6 +897,48 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         return button
     }
 
+    private func makeStatusBarProviderCheckboxes(_ selected: [QuotaProvider]) -> NSView {
+        let selectedSet = Set(selected)
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.spacing = 10
+        stack.alignment = .centerY
+        for (index, provider) in QuotaProvider.allCases.enumerated() {
+            let button = HelpButton(checkboxWithTitle: provider.title, target: self, action: #selector(toggleStatusBarProviderCheckbox(_:)))
+            let isChecked = selectedSet.contains(provider)
+            button.state = isChecked ? .on : .off
+            button.tag = index
+            button.controlSize = .small
+            button.font = .systemFont(ofSize: 11, weight: .medium)
+            button.allowsMixedState = false
+            button.isEnabled = !(isChecked && selectedSet.count <= 1)
+            button.toolTip = button.isEnabled
+                ? "在顶部菜单栏显示或隐藏 \(provider.title)"
+                : "顶部菜单栏至少保留一个显示项"
+            button.setAccessibilityLabel("顶部菜单栏显示 \(provider.title)")
+            stack.addArrangedSubview(button)
+        }
+        if selected.count > 1 {
+            let orderText = selected.map(\.title).joined(separator: " → ")
+            let rotateButton = makeActionButton("调序", action: #selector(rotateStatusBarProvidersAction))
+            rotateButton.toolTip = "当前顺序：\(orderText)，点击调整菜单栏上下排列顺序"
+            rotateButton.setAccessibilityLabel("调整菜单栏显示顺序")
+            stack.addArrangedSubview(rotateButton)
+        }
+        return stack
+    }
+
+    @objc private func toggleStatusBarProviderCheckbox(_ sender: NSButton) {
+        guard QuotaProvider.allCases.indices.contains(sender.tag) else { return }
+        actions.toggleStatusBarProvider(QuotaProvider.allCases[sender.tag])
+        refreshActivePage()
+    }
+
+    @objc private func rotateStatusBarProvidersAction() {
+        actions.rotateStatusBarProviders()
+        refreshActivePage()
+    }
+
     private func makeDisplayPicker(_ state: SettingsState) -> NSPopUpButton {
         let picker = NSPopUpButton(frame: .zero, pullsDown: false)
         picker.font = .systemFont(ofSize: 11)
@@ -923,6 +996,9 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     @objc private func openNodeScores() { actions.openNodeScores() }
     @objc private func openDisplaySleep() { actions.openDisplaySleep() }
     @objc private func refreshQuota() { actions.refreshQuota() }
+    @objc private func configureGeminiBridge() { actions.configureGeminiBridge(); refreshActivePage() }
+    @objc private func removeGeminiBridge() { actions.removeGeminiBridge(); refreshActivePage() }
+    @objc private func copyGeminiBridgeCommand() { actions.copyGeminiBridgeCommand() }
     @objc private func openResetCalendar() { actions.openResetCalendar() }
     @objc private func checkUpdates() { actions.checkUpdates() }
     @objc private func showOnboarding() { actions.showOnboarding?() }

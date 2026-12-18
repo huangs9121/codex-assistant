@@ -14,6 +14,26 @@ if [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
     echo "Invalid BUILD_NUMBER in version.env" >&2
     exit 1
 fi
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != "--test-only" ]]; then
+    echo "Usage: $0 [--test-only]" >&2
+    exit 2
+fi
+# Recent Command Line Tools ship the SwiftUI SDK without its compiler macros.
+# Use the installed full toolchain for this process when no override was set.
+if [[ -z "${DEVELOPER_DIR:-}" && -z "${CODEX_QUOTA_SDK:-}" &&
+      "$(xcode-select -p)" == "/Library/Developer/CommandLineTools" &&
+      -x "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild" ]]; then
+    export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
+SWIFT_FLAGS=(--build-system native --disable-sandbox --package-path "$PACKAGE_ROOT")
+if [[ -n "${CODEX_QUOTA_SDK:-}" ]]; then
+    SWIFT_FLAGS+=(--sdk "$CODEX_QUOTA_SDK")
+fi
+swift run "${SWIFT_FLAGS[@]}" CodexQuotaCoreTests
+if [[ "${1:-}" == "--test-only" ]]; then
+    exit 0
+fi
+
 WORKSPACE_ROOT="$(cd "$PACKAGE_ROOT/../.." && pwd)"
 OUTPUT_DIR="$WORKSPACE_ROOT/outputs"
 APP="$OUTPUT_DIR/Codex Quota.app"
@@ -21,89 +41,45 @@ ZIP="$OUTPUT_DIR/Codex Quota-arm64.zip"
 TEMP_DIR="$PACKAGE_ROOT/.build-app"
 STAGING_APP="$TEMP_DIR/Codex Quota.app"
 STAGING_ZIP="$TEMP_DIR/Codex Quota-arm64.zip"
-BACKUP_APP="$OUTPUT_DIR/.Codex Quota.app.backup.$$"
-BACKUP_ZIP="$OUTPUT_DIR/.Codex Quota-arm64.zip.backup.$$"
-RETIRED_BACKUP_APP="$TEMP_DIR/previous.app"
-RETIRED_BACKUP_ZIP="$TEMP_DIR/previous.zip"
-ICONSET="$TEMP_DIR/icon.iconset"
-SOURCE_ICON="$TEMP_DIR/icon-1024.png"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-HAD_PREVIOUS_APP=0
-HAD_PREVIOUS_ZIP=0
-APP_BACKED_UP=0
-ZIP_BACKED_UP=0
-NEW_APP_INSTALLED=0
-NEW_ZIP_INSTALLED=0
-REPLACEMENT_STARTED=0
-REPLACEMENT_COMMITTED=0
+PRODUCTS=("Codex Quota.app" "Codex Quota-arm64.zip" "Codex Quota-arm64.zip.sha256")
+REPLACING=0
+COMMITTED=0
 
+# Acquire the staging directory before installing the trap. Another invocation
+# (or an interrupted replacement) may still own the files in this directory.
+if ! mkdir "$TEMP_DIR"; then
+    echo "Staging directory is in use or needs recovery: $TEMP_DIR" >&2
+    exit 1
+fi
 cleanup() {
-    status=$?
+    local status=$? name
     trap - EXIT
-
-    if [[ "$status" != "0" && "$REPLACEMENT_STARTED" == "1" && "$REPLACEMENT_COMMITTED" == "0" ]]; then
-        if [[ "$NEW_APP_INSTALLED" == "1" ]]; then
-            rm -rf "$APP"
-        fi
-        if [[ "$NEW_ZIP_INSTALLED" == "1" ]]; then
-            rm -f "$ZIP"
-        fi
-
-        if [[ "$APP_BACKED_UP" == "1" ]]; then
-            if [[ -e "$BACKUP_APP" ]]; then
-                mv "$BACKUP_APP" "$APP" || status=1
-            elif [[ -e "$RETIRED_BACKUP_APP" ]]; then
-                mv "$RETIRED_BACKUP_APP" "$APP" || status=1
-            else
-                status=1
+    trap '' HUP INT TERM
+    if [[ "$REPLACING" == 1 && "$COMMITTED" == 0 ]]; then
+        for name in "${PRODUCTS[@]}"; do
+            # If the staged file is gone, it was moved into outputs.
+            if [[ ! -e "$TEMP_DIR/$name" ]]; then
+                mv "$OUTPUT_DIR/$name" "$TEMP_DIR/$name" || exit 1
             fi
-        fi
-        if [[ "$ZIP_BACKED_UP" == "1" ]]; then
-            if [[ -e "$BACKUP_ZIP" ]]; then
-                mv "$BACKUP_ZIP" "$ZIP" || status=1
-            elif [[ -e "$RETIRED_BACKUP_ZIP" ]]; then
-                mv "$RETIRED_BACKUP_ZIP" "$ZIP" || status=1
-            else
-                status=1
+            if [[ -e "$TEMP_DIR/previous/$name" ]]; then
+                mv "$TEMP_DIR/previous/$name" "$OUTPUT_DIR/$name" || exit 1
             fi
-        fi
+        done
     fi
-
     rm -rf "$TEMP_DIR"
     exit "$status"
 }
-
 trap cleanup EXIT
-rm -rf "$TEMP_DIR"
-mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources" "$STAGING_APP/Contents/Library/LaunchServices" "$ICONSET"
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources" "$STAGING_APP/Contents/Library/LaunchServices" "$TEMP_DIR/previous"
 
-SDK_FLAGS=()
-if [[ -n "${CODEX_QUOTA_SDK:-}" ]]; then
-    SDK_FLAGS=(--sdk "$CODEX_QUOTA_SDK")
-fi
-
-swift run "${SDK_FLAGS[@]}" --build-system native --disable-sandbox --package-path "$PACKAGE_ROOT" CodexQuotaCoreTests
-swift build "${SDK_FLAGS[@]}" --build-system native --disable-sandbox --package-path "$PACKAGE_ROOT" -c release --arch arm64
-BIN_DIR="$(swift build "${SDK_FLAGS[@]}" --build-system native --disable-sandbox --package-path "$PACKAGE_ROOT" -c release --arch arm64 --show-bin-path)"
+swift build "${SWIFT_FLAGS[@]}" -c release --arch arm64
+BIN_DIR="$(swift build "${SWIFT_FLAGS[@]}" -c release --arch arm64 --show-bin-path)"
 cp "$BIN_DIR/CodexQuotaApp" "$STAGING_APP/Contents/MacOS/CodexQuotaApp"
 cp "$BIN_DIR/CodexQuotaSleepHelper" "$STAGING_APP/Contents/Library/LaunchServices/CodexQuotaSleepHelper"
-
-swift "$SCRIPT_DIR/generate_icon.swift" "$SOURCE_ICON"
-while IFS=: read -r size name; do
-    sips -z "$size" "$size" "$SOURCE_ICON" --out "$ICONSET/$name" >/dev/null
-done <<'SIZES'
-16:icon_16x16.png
-32:icon_16x16@2x.png
-32:icon_32x32.png
-64:icon_32x32@2x.png
-128:icon_128x128.png
-256:icon_128x128@2x.png
-256:icon_256x256.png
-512:icon_256x256@2x.png
-512:icon_512x512.png
-1024:icon_512x512@2x.png
-SIZES
-iconutil -c icns "$ICONSET" -o "$STAGING_APP/Contents/Resources/icon.icns"
 
 # Approved Chenshou assets; keep the bundle identity and update path stable.
 cp "$PACKAGE_ROOT/Resources/chenshou.icns" "$STAGING_APP/Contents/Resources/icon.icns"
@@ -225,42 +201,19 @@ if find "$VERIFY_ZIP_APP" \( -perm -002 -o -perm -020 \) -print -quit | grep -q 
 fi
 codesign --verify --deep --strict "$VERIFY_ZIP_APP"
 
+(cd "$TEMP_DIR" && shasum -a 256 "Codex Quota-arm64.zip" > "Codex Quota-arm64.zip.sha256")
+
 mkdir -p "$OUTPUT_DIR"
-test ! -e "$BACKUP_APP"
-test ! -e "$BACKUP_ZIP"
-if [[ -e "$APP" ]]; then
-    HAD_PREVIOUS_APP=1
-fi
-if [[ -e "$ZIP" ]]; then
-    HAD_PREVIOUS_ZIP=1
-fi
+REPLACING=1
+for name in "${PRODUCTS[@]}"; do
+    if [[ -e "$OUTPUT_DIR/$name" ]]; then
+        mv "$OUTPUT_DIR/$name" "$TEMP_DIR/previous/$name"
+    fi
+    mv "$TEMP_DIR/$name" "$OUTPUT_DIR/$name"
+done
+COMMITTED=1
 
-REPLACEMENT_STARTED=1
-if [[ "$HAD_PREVIOUS_APP" == "1" ]]; then
-    mv "$APP" "$BACKUP_APP"
-    APP_BACKED_UP=1
-fi
-if [[ "$HAD_PREVIOUS_ZIP" == "1" ]]; then
-    mv "$ZIP" "$BACKUP_ZIP"
-    ZIP_BACKED_UP=1
-fi
-
-mv "$STAGING_APP" "$APP"
-NEW_APP_INSTALLED=1
-mv "$STAGING_ZIP" "$ZIP"
-NEW_ZIP_INSTALLED=1
-
-# 不在 LaunchServices 注册构建产物，避免 Launchpad 出现重复图标；注销历史残留
+# Avoid a second Launchpad entry for the development bundle.
 "$LSREGISTER" -u "$APP" 2>/dev/null || true
-touch "$APP"
-
-if [[ "$APP_BACKED_UP" == "1" ]]; then
-    mv "$BACKUP_APP" "$RETIRED_BACKUP_APP"
-fi
-if [[ "$ZIP_BACKED_UP" == "1" ]]; then
-    mv "$BACKUP_ZIP" "$RETIRED_BACKUP_ZIP"
-fi
-REPLACEMENT_COMMITTED=1
-
 echo "Built $APP"
 echo "Built $ZIP"

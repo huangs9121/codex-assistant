@@ -16,16 +16,14 @@ public enum AccountRateLimitsParser {
         let windows = ["primary", "secondary"].compactMap { name -> QuotaWindow? in
             guard
                 let window = rateLimits[name] as? [String: Any],
-                let number = window["usedPercent"] as? NSNumber,
-                CFGetTypeID(number) != CFBooleanGetTypeID(),
-                number.doubleValue.isFinite
+                let usedPercent = QuotaParser.finiteNumber(window["usedPercent"])
             else {
                 return nil
             }
             return QuotaWindow(
-                usedPercent: number.doubleValue,
-                resetsAt: resetDate(from: window["resetsAt"]),
-                windowDuration: duration(fromMinutes: window["windowDurationMins"])
+                usedPercent: usedPercent,
+                resetsAt: QuotaParser.resetDate(from: window["resetsAt"]),
+                windowDuration: QuotaParser.duration(fromMinutes: window["windowDurationMins"])
             )
         }
 
@@ -75,29 +73,5 @@ public enum AccountRateLimitsParser {
             return nil
         }
         return rateLimits
-    }
-
-    private static func resetDate(from value: Any?) -> Date? {
-        guard
-            let number = value as? NSNumber,
-            CFGetTypeID(number) != CFBooleanGetTypeID(),
-            number.doubleValue.isFinite,
-            (0...253_402_300_799).contains(number.doubleValue)
-        else {
-            return nil
-        }
-        return Date(timeIntervalSince1970: number.doubleValue)
-    }
-
-    private static func duration(fromMinutes value: Any?) -> TimeInterval? {
-        guard
-            let number = value as? NSNumber,
-            CFGetTypeID(number) != CFBooleanGetTypeID(),
-            number.doubleValue.isFinite,
-            number.doubleValue > 0
-        else {
-            return nil
-        }
-        return number.doubleValue * 60
     }
 }

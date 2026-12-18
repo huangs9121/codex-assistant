@@ -158,7 +158,7 @@ final class NotchPanelController {
         animationGeneration += 1
         let generation = animationGeneration
         isExpanded = false
-        let finish = { [weak self] in
+        let finish: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, generation == animationGeneration, !isExpanded else { return }
             panel.resignKey()
         }

@@ -430,14 +430,14 @@ final class TaskStatusController {
         return (cli, Set(owners.keys))
     }
 
-    /// Shared by the Codex and Claude session scanners.
+    /// Shared by the local session scanners.
     nonisolated static func processOutput(_ executable: String, _ arguments: [String], allowPartial: Bool = false) -> String? {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             // Read before waiting: output larger than the pipe buffer would otherwise block

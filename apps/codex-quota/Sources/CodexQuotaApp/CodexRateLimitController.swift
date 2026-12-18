@@ -42,8 +42,10 @@ final class CodexRateLimitController {
 
     private static let initializeRequestID = 1
     private static let responseTimeout: TimeInterval = 8
+    private static let maximumLineBytes = 1_024 * 1_024
 
     private var process: Process?
+    private var serverID: UUID?
     private var inputHandle: FileHandle?
     private var outputHandle: FileHandle?
     private var errorHandle: FileHandle?
@@ -79,13 +81,14 @@ final class CodexRateLimitController {
             finishInitialization(with: .failure(failure))
             return
         }
+        let startingServerID = serverID
         let timeout = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
-                guard self?.waitingForInitialization != nil else {
+                guard let self, serverID == startingServerID, waitingForInitialization != nil else {
                     return
                 }
-                self?.finishInitialization(with: .failure(.timedOut))
-                self?.stopServer()
+                stopServer()
+                finishInitialization(with: .failure(.timedOut))
             }
         }
         initializationTimeout = timeout
@@ -128,6 +131,7 @@ final class CodexRateLimitController {
             return .cliMissing
         }
 
+        let serverID = UUID()
         let process = Process()
         let inputPipe = Pipe()
         let outputPipe = Pipe()
@@ -141,8 +145,9 @@ final class CodexRateLimitController {
         let outputHandle = outputPipe.fileHandleForReading
         outputHandle.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            Task { @MainActor [weak self] in
-                self?.consume(data)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.serverID == serverID else { return }
+                consume(data, from: serverID)
             }
         }
         let errorHandle = errorPipe.fileHandleForReading
@@ -151,7 +156,9 @@ final class CodexRateLimitController {
         }
         process.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.serverTerminated()
+                guard let self, self.serverID == serverID else { return }
+                stopServer(terminate: false)
+                failAllRequests(with: .exited)
             }
         }
 
@@ -164,6 +171,7 @@ final class CodexRateLimitController {
         }
 
         self.process = process
+        self.serverID = serverID
         inputHandle = inputPipe.fileHandleForWriting
         self.outputHandle = outputHandle
         self.errorHandle = errorHandle
@@ -205,17 +213,25 @@ final class CodexRateLimitController {
         do {
             try inputHandle?.write(contentsOf: data)
         } catch {
-            failAllRequests(with: .exited)
             stopServer()
+            failAllRequests(with: .exited)
         }
     }
 
-    private func consume(_ data: Data) {
+    private func consume(_ data: Data, from serverID: UUID) {
         guard !data.isEmpty else {
             return
         }
         outputBuffer.append(data)
-        while let newline = outputBuffer.firstIndex(of: 0x0A) {
+        while self.serverID == serverID {
+            let newline = outputBuffer.firstIndex(of: 0x0A)
+            let lineBytes = (newline ?? outputBuffer.endIndex) - outputBuffer.startIndex
+            guard lineBytes <= Self.maximumLineBytes else {
+                stopServer()
+                failAllRequests(with: .unreadable)
+                return
+            }
+            guard let newline else { return }
             let line = Data(outputBuffer[..<newline])
             outputBuffer.removeSubrange(...newline)
             consumeLine(line)
@@ -235,8 +251,8 @@ final class CodexRateLimitController {
             initializationTimeout?.cancel()
             initializationTimeout = nil
             guard root["result"] != nil else {
-                finishInitialization(with: .failure(Self.failure(in: root)))
                 stopServer()
+                finishInitialization(with: .failure(Self.failure(in: root)))
                 return
             }
             initialized = true
@@ -278,8 +294,8 @@ final class CodexRateLimitController {
             return
         }
         pendingRequest = nil
-        request.completion(.failure(.timedOut))
         stopServer()
+        request.completion(.failure(.timedOut))
     }
 
     private func finishInitialization(with result: Result) {
@@ -293,26 +309,17 @@ final class CodexRateLimitController {
     }
 
     private func failAllRequests(with failure: Failure) {
-        finishInitialization(with: .failure(failure))
-        guard let request = pendingRequest else {
-            return
-        }
-        request.timeout.cancel()
+        let request = pendingRequest
         pendingRequest = nil
-        request.completion(.failure(failure))
-    }
-
-    private func serverTerminated() {
-        guard process != nil else {
-            return
-        }
-        failAllRequests(with: .exited)
-        stopServer(terminate: false)
+        request?.timeout.cancel()
+        finishInitialization(with: .failure(failure))
+        request?.completion(.failure(failure))
     }
 
     private func stopServer(terminate: Bool = true) {
         let process = process
         self.process = nil
+        serverID = nil
         initialized = false
         outputHandle?.readabilityHandler = nil
         errorHandle?.readabilityHandler = nil

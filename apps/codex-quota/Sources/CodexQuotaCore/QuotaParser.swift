@@ -18,8 +18,7 @@ public enum QuotaParser {
         let windows = ["primary", "secondary"].compactMap { name -> QuotaWindow? in
             guard
                 let limit = rateLimits[name] as? [String: Any],
-                let usedPercent = limit["used_percent"] as? Double,
-                usedPercent.isFinite
+                let usedPercent = finiteNumber(limit["used_percent"])
             else {
                 return nil
             }
@@ -58,16 +57,14 @@ public enum QuotaParser {
         )
     }
 
-    private static func resetDate(from value: Any?) -> Date? {
+    static func resetDate(from value: Any?) -> Date? {
         guard
-            !(value is Bool),
-            let number = value as? NSNumber,
-            number.doubleValue.isFinite,
-            (0...253_402_300_799).contains(number.doubleValue)
+            let number = finiteNumber(value),
+            (0...253_402_300_799).contains(number)
         else {
             return nil
         }
-        return Date(timeIntervalSince1970: number.doubleValue)
+        return Date(timeIntervalSince1970: number)
     }
 
     private static func observedAt(from value: Any?) -> Date? {
@@ -86,15 +83,20 @@ public enum QuotaParser {
         return standardFormatter.date(from: timestamp)
     }
 
-    private static func duration(fromMinutes value: Any?) -> TimeInterval? {
+    static func duration(fromMinutes value: Any?) -> TimeInterval? {
+        guard let minutes = finiteNumber(value), minutes > 0 else { return nil }
+        let seconds = minutes * 60
+        return seconds.isFinite ? seconds : nil
+    }
+
+    static func finiteNumber(_ value: Any?) -> Double? {
         guard
             let number = value as? NSNumber,
             CFGetTypeID(number) != CFBooleanGetTypeID(),
-            number.doubleValue.isFinite,
-            number.doubleValue > 0
+            number.doubleValue.isFinite
         else {
             return nil
         }
-        return number.doubleValue * 60
+        return number.doubleValue
     }
 }

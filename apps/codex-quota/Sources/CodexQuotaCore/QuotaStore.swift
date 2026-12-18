@@ -57,7 +57,7 @@ public struct QuotaStore: Sendable {
                 return nil
             }
 
-            let limit = min(Int(size), Self.maximumBytesPerFile)
+            let limit = Int(min(size, UInt64(Self.maximumBytesPerFile)))
             var byteCount = min(Self.initialBytesPerFile, limit)
             while true {
                 if
@@ -81,12 +81,13 @@ public struct QuotaStore: Sendable {
         }
     }
 
-    private func latestSnapshot(in contents: String) -> QuotaSnapshot? {
+    private func latestSnapshot(in contents: Data) -> QuotaSnapshot? {
         contents
-            .split(whereSeparator: \Character.isNewline)
+            .split(separator: 0x0A)
             .reversed()
             .lazy
-            .compactMap { QuotaParser.snapshot(from: String($0)) }
+            .compactMap { String(data: $0, encoding: .utf8) }
+            .compactMap { QuotaParser.snapshot(from: $0) }
             .first
     }
 
@@ -94,7 +95,7 @@ public struct QuotaStore: Sendable {
         from handle: FileHandle,
         fileSize: UInt64,
         byteCount: Int
-    ) throws -> String? {
+    ) throws -> Data? {
         let offset = fileSize - UInt64(byteCount)
         var startsAtLineBoundary = offset == 0
         if offset > 0 {
@@ -117,6 +118,6 @@ public struct QuotaStore: Sendable {
             data.removeSubrange(data.startIndex...firstNewline)
         }
 
-        return String(data: data, encoding: .utf8)
+        return data
     }
 }

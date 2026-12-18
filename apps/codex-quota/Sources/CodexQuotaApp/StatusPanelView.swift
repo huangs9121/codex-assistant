@@ -22,27 +22,42 @@ struct StatusPanelView: View {
     let onClearFinishedThreads: () -> Void
     let onToggleSleep: () -> Void
     var onOpenClaudeSession: (ClaudeCodeSession) -> Void = { _ in }
+    var onOpenGeminiSession: (AntigravitySession) -> Void = { _ in }
+    var onOpenGeminiSettings: () -> Void = {}
 
     private var cn: Bool { text.language == .simplifiedChinese }
-    private var isClaude: Bool { model.selectedQuotaProvider == .claude }
-    /// Codex keeps the system accent of the 1.4.5 panel; Claude uses its own colour.
-    private var barColor: Color {
-        isClaude ? Color(red: 0.85, green: 0.49, blue: 0.36) : Color(nsColor: .controlAccentColor)
+    private var displayedProviders: [QuotaProvider] {
+        model.statusBarProviders.isEmpty ? [model.selectedQuotaProvider] : model.statusBarProviders
+    }
+    private var hiddenProviders: [QuotaProvider] {
+        let shown = Set(displayedProviders)
+        return QuotaProvider.allCases.filter { !shown.contains($0) }
     }
 
-    private var quotaData: StatusPanelQuotaData {
-        StatusPanelQuotaData(snapshot: model.snapshot, now: model.now)
+    private func brandColor(for provider: QuotaProvider) -> Color {
+        switch provider {
+        case .codex: Color(nsColor: .controlAccentColor)
+        case .claude: Color(red: 0.85, green: 0.49, blue: 0.36)
+        case .gemini: Color(red: 0.36, green: 0.48, blue: 0.96)
+        }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             quotaSection
-            if isClaude {
+            ShadowrocketTrafficView(controller: model.traffic, cn: cn)
+            switch model.selectedQuotaProvider {
+            case .claude:
                 if !model.claudeSessions.isEmpty {
                     Divider()
                     claudeSection
                 }
-            } else {
+            case .gemini:
+                if !model.geminiSessions.isEmpty {
+                    Divider()
+                    geminiSection
+                }
+            case .codex:
                 if model.showsResetForecast {
                     resetForecastSection
                 }
@@ -68,157 +83,120 @@ struct StatusPanelView: View {
     }
 
     private var quotaSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Picker(text.quotaTitle, selection: Binding(
-                    get: { model.selectedQuotaProvider },
-                    set: { model.selectQuotaProvider($0) }
-                )) {
-                    ForEach(QuotaProvider.allCases, id: \.self) { Text($0.title).tag($0) }
+        let providers = displayedProviders
+        let isMulti = providers.count > 1
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(
+                    isMulti
+                        ? (cn ? "多平台额度总览" : "Multi-Platform Quotas")
+                        : (cn ? "额度总览" : "Quota Overview")
+                )
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                if isMulti {
+                    Button {
+                        model.onRotateStatusBarProviders?()
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .buttonHelp(cn ? "调整菜单栏上下显示顺序" : "Switch menu bar display order")
+                    .accessibilityLabel(cn ? "调整菜单栏上下显示顺序" : "Switch menu bar display order")
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .fixedSize()
-                Text(cn ? "配额" : "Quota")
-                    .font(.system(size: 13, weight: .semibold))
-                Spacer(minLength: 8)
-                if !(isClaude && quotaData.planName == nil) {
-                    Text(quotaData.planName ?? "--")
-                        .font(.system(size: 11))
+                Button {
+                    model.onRefreshQuota?()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Color(nsColor: .separatorColor).opacity(0.22),
-                            in: Capsule()
-                        )
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .buttonHelp(cn ? "刷新当前显示的平台额度" : "Refresh displayed quotas")
+                .accessibilityLabel(cn ? "刷新额度" : "Refresh quotas")
+            }
+
+            VStack(spacing: 8) {
+                ForEach(providers, id: \.self) { provider in
+                    ProviderQuotaOverviewCard(
+                        provider: provider,
+                        data: StatusPanelQuotaData(
+                            snapshot: model.quotaSnapshot(for: provider),
+                            now: model.now
+                        ),
+                        status: model.quotaStatus(for: provider),
+                        detail: model.quotaDetail(for: provider),
+                        isStale: model.isQuotaStale(for: provider),
+                        needsGeminiBridgeSetup: provider == .gemini && model.geminiNeedsBridgeSetup,
+                        isFocused: provider == model.selectedQuotaProvider,
+                        showsFocusHighlight: isMulti,
+                        canHideFromStatusBar: isMulti,
+                        brandColor: brandColor(for: provider),
+                        now: model.now,
+                        text: text,
+                        onSelect: {
+                            if model.selectedQuotaProvider != provider {
+                                model.selectQuotaProvider(provider)
+                            }
+                        },
+                        onHide: {
+                            model.onToggleStatusBarProvider?(provider)
+                        },
+                        onRotateOrder: {
+                            model.onRotateStatusBarProviders?()
+                        },
+                        onOpenGeminiSettings: onOpenGeminiSettings
+                    )
                 }
             }
 
-            Group {
-                if let primaryWindow = quotaData.primaryWindow {
-                    primaryQuotaRow(primaryWindow)
-                        .padding(.top, 9)
-                }
-
-                if let secondaryWindow = quotaData.secondaryWindow {
-                    secondaryQuotaRow(secondaryWindow)
-                        .padding(.top, 10)
-                }
-            }
-            .opacity(model.quotaStale ? 0.45 : 1)
-
-            if
-                quotaData.primaryWindow == nil,
-                quotaData.secondaryWindow == nil
-            {
-                Text(model.quotaStatus.isEmpty ? text.waitingForData : model.quotaStatus)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 12)
-            } else {
-                if allResetsUnknown {
-                    Text(missingResetText)
+            if !hiddenProviders.isEmpty {
+                HStack(spacing: 6) {
+                    Text(cn ? "添加到菜单栏：" : "Add to bar:")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
-                        .padding(.top, 7)
+                    ForEach(hiddenProviders, id: \.self) { provider in
+                        Button {
+                            model.onToggleStatusBarProvider?(provider)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 9, weight: .bold))
+                                Image(nsImage: BatteryStatusRenderer.logoImage(for: provider, size: 10))
+                                    .renderingMode(.template)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 10, height: 10)
+                                Text(provider.title)
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                Color(nsColor: .separatorColor).opacity(0.18),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .buttonHelp(cn ? "在菜单栏同时显示 \(provider.title)" : "Show \(provider.title) in menu bar")
+                        .accessibilityLabel(cn ? "添加 \(provider.title) 到菜单栏" : "Add \(provider.title) to menu bar")
+                    }
+                    Spacer(minLength: 0)
                 }
-                if !model.quotaStatus.isEmpty {
-                    Text(model.quotaStatus)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                        .buttonHelp(model.quotaDetail)
-                        .padding(.top, allResetsUnknown ? 3 : 9)
-                }
+                .padding(.top, 1)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 13)
-    }
-
-    private func primaryQuotaRow(
-        _ window: StatusPanelQuotaWindow
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(window.remainingPercent)%")
-                    .font(.system(size: 28, weight: .semibold))
-                    .monospacedDigit()
-                Text(windowLabel(for: window.windowDuration))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            QuotaProgressBar(
-                percent: window.remainingPercent,
-                height: 5,
-                color: barColor
-            )
-            resetTimeRow(primaryResetLabel(for: window), window: window)
-        }
-    }
-
-    private func secondaryQuotaRow(
-        _ window: StatusPanelQuotaWindow
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text("\(window.remainingPercent)%")
-                    .font(.system(size: 17, weight: .semibold))
-                    .monospacedDigit()
-                Text(windowLabel(for: window.windowDuration))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            QuotaProgressBar(percent: window.remainingPercent, height: 4, color: barColor)
-            resetTimeRow(secondaryResetLabel(for: window), window: window)
-        }
-    }
-
-    @ViewBuilder
-    private func resetTimeRow(_ label: String?, window: StatusPanelQuotaWindow) -> some View {
-        if let label {
-            resetTimeLine(label, window: window)
-        }
-    }
-
-    private func resetTimeLine(_ label: String, window: StatusPanelQuotaWindow) -> some View {
-        HStack(spacing: 5) {
-            Text(label)
-                .foregroundStyle(.tertiary)
-                .monospacedDigit()
-            if let reset = window.resetsAt, reset.timeIntervalSince1970.isFinite {
-                Image(systemName: "info.circle")
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
-                    .resetTimeHelp(resetTimeHelp(for: reset))
-                    .accessibilityLabel(text.language == .simplifiedChinese ? "查看重置时间" : "View reset time")
-            }
-        }
-        .font(.system(size: 11))
-    }
-
-    private func resetTimeHelp(for date: Date) -> ResetTimeHelp {
-        let formatter = DateFormatter()
-        formatter.locale = text.language.locale
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .current
-        formatter.dateFormat = text.language == .simplifiedChinese ? "yyyy年M月d日 HH:mm" : "MMM d, yyyy HH:mm"
-        let value = formatter.string(from: date)
-        formatter.dateFormat = "ZZZZ"
-        let zoneName = TimeZone.current.identifier == "Asia/Shanghai"
-            ? (text.language == .simplifiedChinese ? "北京时间" : "Beijing time")
-            : (text.language == .simplifiedChinese ? "本地时间" : "Local time")
-        return ResetTimeHelp(
-            title: text.language == .simplifiedChinese ? "重置时间" : "Reset time",
-            date: value, timeZone: "\(zoneName) · \(formatter.string(from: date))"
-        )
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
     }
 
     private var resetForecastSection: some View {
@@ -241,6 +219,10 @@ struct StatusPanelView: View {
                 .buttonHelp(text.language == .simplifiedChinese ? "在 AIHOT 查看历史、中文译文和原帖" : "View history, translations and sources on AIHOT")
                 Button("Tibo · X") { NSWorkspace.shared.open(URL(string: "https://x.com/thsottiaux")!) }
                     .buttonHelp(text.language == .simplifiedChinese ? "打开 Tibo 的 X 主页" : "Open Tibo on X")
+                    .fixedSize()
+                Button("Andrew · X") { NSWorkspace.shared.open(URL(string: "https://x.com/ajambrosino")!) }
+                    .buttonHelp(text.language == .simplifiedChinese ? "打开 Andrew 的 X 主页" : "Open Andrew on X")
+                    .fixedSize()
             }
             .font(.system(size: 12))
             .buttonStyle(.plain)
@@ -405,6 +387,51 @@ struct StatusPanelView: View {
         .padding(.bottom, 5)
     }
 
+    private var geminiSection: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Text(cn ? "Gemini 会话" : "Gemini Sessions")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 8)
+                Button(action: onClearCompletedTasks) {
+                    Image(systemName: "eraser")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color(nsColor: .controlAccentColor))
+                .disabled(!model.canClearGeminiSessions)
+                .buttonHelp(cn ? "清理已完成" : "Clear completed")
+                let running = model.geminiSessions.filter {
+                    guard $0.status == .running, case .desktop = $0.origin else { return false }
+                    return true
+                }.count
+                if running > 0 {
+                    Circle()
+                        .fill(Color(nsColor: .controlAccentColor))
+                        .frame(width: 6, height: 6)
+                    Text(text.runningTaskCount(running))
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: .controlAccentColor))
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 5)
+
+            ScrollView(.vertical) {
+                VStack(spacing: 0) {
+                    ForEach(model.geminiSessions) { session in
+                        GeminiSessionRow(session: session, text: text, onOpen: onOpenGeminiSession)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+        }
+        .padding(.bottom, 5)
+    }
+
     private var cliSection: some View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
@@ -492,7 +519,7 @@ struct StatusPanelView: View {
                 Text(
                     text.updatedAt(
                         UpdateTimeFormatter.string(
-                            observedAt: quotaData.observedAt
+                            observedAt: model.latestDisplayedObservedAt()
                         )
                     )
                 )
@@ -570,63 +597,272 @@ struct StatusPanelView: View {
         return stateText
     }
 
-    private func windowLabel(for duration: TimeInterval?) -> String {
-        switch StatusPanelQuotaWindowKind(windowDuration: duration) {
-        case .fiveHour:
-            return text.fiveHourWindow
-        case .weekly:
-            return text.weeklyWindow
-        case .generic:
-            return text.quotaWindow
-        }
-    }
+}
 
-    /// A full window without a reset time needs no line; otherwise say it was not received,
-    /// never "--" that could read as "cannot reset".
-    private func missingResetLabel(for window: StatusPanelQuotaWindow) -> String? {
-        guard !allResetsUnknown, window.remainingPercent < 100 else { return nil }
-        return missingResetText
-    }
+private struct ProviderQuotaOverviewCard: View {
+    let provider: QuotaProvider
+    let data: StatusPanelQuotaData
+    let status: String
+    let detail: String
+    let isStale: Bool
+    let needsGeminiBridgeSetup: Bool
+    let isFocused: Bool
+    let showsFocusHighlight: Bool
+    let canHideFromStatusBar: Bool
+    let brandColor: Color
+    let now: Date
+    let text: AppText
+    let onSelect: () -> Void
+    let onHide: () -> Void
+    let onRotateOrder: () -> Void
+    let onOpenGeminiSettings: () -> Void
 
-    /// When no window has a reset time, one line below the rows says so instead of one per row.
+    @State private var isHovered = false
+
+    private var cn: Bool { text.language == .simplifiedChinese }
+    private var windows: [StatusPanelQuotaWindow] {
+        [data.primaryWindow, data.secondaryWindow].compactMap { $0 }
+    }
     private var allResetsUnknown: Bool {
-        StatusPanelResetSummary(windows: [quotaData.primaryWindow, quotaData.secondaryWindow].compactMap { $0 }) == .allUnknown
+        StatusPanelResetSummary(windows: windows) == .allUnknown
+    }
+    private var missingResetText: String {
+        cn ? "尚未获取重置时间" : "Reset time not received yet"
+    }
+    private var isLowPrimary: Bool {
+        (data.primaryWindow?.remainingPercent ?? 100) <= 15
+    }
+    private var activeBarColor: Color {
+        isLowPrimary ? Color(nsColor: .systemRed) : brandColor
+    }
+    private var planLabel: String? {
+        data.planBadgeName ?? data.planName
     }
 
-    private var missingResetText: String { cn ? "尚未获取重置时间" : "Reset time not received yet" }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            headerRow
 
-    private func primaryResetLabel(
-        for window: StatusPanelQuotaWindow
-    ) -> String? {
-        guard window.resetsAt != nil else { return missingResetLabel(for: window) }
-        guard let value = ResetCountdownFormatter.panelCountdownValue(
-            resetsAt: window.resetsAt,
-            now: model.now,
-            language: text.language
-        ) else {
-            return "--"
-        }
-        return text.resetsIn(value)
-    }
+            if let primary = data.primaryWindow {
+                Group {
+                    QuotaProgressBar(
+                        percent: primary.remainingPercent,
+                        height: 5,
+                        color: activeBarColor
+                    )
 
-    private func secondaryResetLabel(
-        for window: StatusPanelQuotaWindow
-    ) -> String? {
-        guard window.resetsAt != nil else { return missingResetLabel(for: window) }
-        if StatusPanelQuotaWindowKind(
-            windowDuration: window.windowDuration
-        ) == .weekly {
-            guard let value = ResetCountdownFormatter.weeklyResetValue(
-                resetsAt: window.resetsAt,
-                language: text.language
-            ) else {
-                return "--"
+                    if let secondary = data.secondaryWindow {
+                        dualWindowFooter(primary: primary, secondary: secondary)
+                    } else {
+                        singleWindowFooter(window: primary)
+                    }
+                }
+                .opacity(isStale ? 0.45 : 1)
+
+                if !status.isEmpty {
+                    Text(status)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .buttonHelp(detail)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(status.isEmpty ? text.waitingForData : status)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .buttonHelp(detail)
+                    if needsGeminiBridgeSetup {
+                        Button(cn ? "配置 Antigravity 同步" : "Configure Antigravity Sync") {
+                            onOpenGeminiSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             }
-            return text.weeklyReset(value)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(cardStroke, lineWidth: (showsFocusHighlight && isFocused) ? 1.1 : 0.75)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture(perform: onSelect)
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            if canHideFromStatusBar {
+                Button(cn ? "调整上下顺序" : "Switch Display Order", action: onRotateOrder)
+                Button(cn ? "从菜单栏隐藏 \(provider.title)" : "Hide \(provider.title) from Menu Bar", action: onHide)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var cardFill: Color {
+        if showsFocusHighlight && isFocused {
+            return Color.primary.opacity(0.075)
+        }
+        if isHovered {
+            return Color.primary.opacity(0.055)
+        }
+        return Color.primary.opacity(0.032)
+    }
+
+    private var cardStroke: Color {
+        if showsFocusHighlight && isFocused {
+            return activeBarColor.opacity(0.55)
+        }
+        return Color(nsColor: .separatorColor).opacity(0.32)
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 6) {
+            Image(nsImage: BatteryStatusRenderer.logoImage(for: provider, size: 13))
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 13, height: 13)
+                .foregroundStyle(activeBarColor)
+                .accessibilityHidden(true)
+
+            Text(provider.title)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+
+            if let planLabel {
+                Text(planLabel)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Color(nsColor: .separatorColor).opacity(0.22),
+                        in: Capsule()
+                    )
+            }
+
+            if canHideFromStatusBar, isHovered {
+                Button(action: onHide) {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .buttonHelp(cn ? "从菜单栏隐藏 \(provider.title)" : "Hide \(provider.title) from menu bar")
+                .accessibilityLabel(cn ? "隐藏 \(provider.title)" : "Hide \(provider.title)")
+            }
+
+            Spacer(minLength: 4)
+
+            if let primary = data.primaryWindow {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("\(primary.remainingPercent)%")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(isLowPrimary ? Color(nsColor: .systemRed) : .primary)
+                        .monospacedDigit()
+                        .opacity(isStale ? 0.45 : 1)
+                    Text(shortWindowLabel(for: primary.windowDuration))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("--")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    private func dualWindowFooter(
+        primary: StatusPanelQuotaWindow,
+        secondary: StatusPanelQuotaWindow
+    ) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                Text("\(shortWindowLabel(for: secondary.windowDuration)) \(secondary.remainingPercent)%")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                QuotaProgressBar(
+                    percent: secondary.remainingPercent,
+                    height: 3.5,
+                    color: brandColor.opacity(0.62)
+                )
+                .frame(width: 44)
+                if let reset = secondary.resetsAt, reset.timeIntervalSince1970.isFinite {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .contentShape(Rectangle())
+                        .resetTimeHelp(resetTimeHelp(for: reset, kind: StatusPanelQuotaWindowKind(windowDuration: secondary.windowDuration)))
+                }
+            }
+            Spacer(minLength: 4)
+            if allResetsUnknown {
+                Text(missingResetText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            } else if let label = resetLabel(for: primary) {
+                resetInfoBadge(label: label, window: primary)
+            }
+        }
+    }
+
+    private func singleWindowFooter(window: StatusPanelQuotaWindow) -> some View {
+        HStack(spacing: 5) {
+            if allResetsUnknown {
+                Text(missingResetText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            } else if let label = resetLabel(for: window) {
+                resetInfoBadge(label: label, window: window)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func resetInfoBadge(label: String, window: StatusPanelQuotaWindow) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
+                .lineLimit(1)
+            if let reset = window.resetsAt, reset.timeIntervalSince1970.isFinite {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                    .resetTimeHelp(resetTimeHelp(for: reset, kind: StatusPanelQuotaWindowKind(windowDuration: window.windowDuration)))
+                    .accessibilityLabel(cn ? "查看重置时间" : "View reset time")
+            }
+        }
+    }
+
+    private func shortWindowLabel(for duration: TimeInterval?) -> String {
+        switch StatusPanelQuotaWindowKind(windowDuration: duration) {
+        case .fiveHour: cn ? "5小时" : "5h"
+        case .weekly: cn ? "本周" : "Week"
+        case .generic: cn ? "额度" : "Quota"
+        }
+    }
+
+    private func resetLabel(for window: StatusPanelQuotaWindow) -> String? {
+        guard window.resetsAt != nil else {
+            return window.remainingPercent >= 100 ? nil : missingResetText
         }
         guard let value = ResetCountdownFormatter.panelCountdownValue(
             resetsAt: window.resetsAt,
-            now: model.now,
+            now: now,
             language: text.language
         ) else {
             return "--"
@@ -634,6 +870,29 @@ struct StatusPanelView: View {
         return text.resetsIn(value)
     }
 
+    private func resetTimeHelp(for date: Date, kind: StatusPanelQuotaWindowKind) -> ResetTimeHelp {
+        let formatter = DateFormatter()
+        formatter.locale = text.language.locale
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = cn ? "yyyy年M月d日 HH:mm" : "MMM d, yyyy HH:mm"
+        let value = formatter.string(from: date)
+        formatter.dateFormat = "ZZZZ"
+        let zoneName = TimeZone.current.identifier == "Asia/Shanghai"
+            ? (cn ? "北京时间" : "Beijing time")
+            : (cn ? "本地时间" : "Local time")
+        let title: String
+        switch kind {
+        case .fiveHour: title = cn ? "5小时窗口重置时间" : "5-hour reset time"
+        case .weekly: title = cn ? "每周窗口重置时间" : "Weekly reset time"
+        case .generic: title = cn ? "重置时间" : "Reset time"
+        }
+        return ResetTimeHelp(
+            title: title,
+            date: value,
+            timeZone: "\(zoneName) · \(formatter.string(from: date))"
+        )
+    }
 }
 
 private struct ResetCalendarRow: View {
@@ -662,7 +921,7 @@ private struct ResetCalendarRow: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     if let post = event.latestPost {
-                        Text(text.language == .simplifiedChinese ? post.text : post.originalText)
+                        Text((post.sourceName.map { $0 + " · " } ?? "") + (text.language == .simplifiedChinese ? post.text : post.originalText))
                             .font(.system(size: 12))
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
@@ -768,6 +1027,75 @@ private struct ClaudeSessionRow: View {
     private var statusColor: Color {
         switch session.status {
         case .running: Color(nsColor: .controlAccentColor)
+        case .waiting: .orange
+        case .completed: .green
+        }
+    }
+
+    private var subtitle: String {
+        if let process = terminalProcess { return text.cliOccupied(process.pid, tty: process.tty) }
+        let status = switch session.status {
+        case .running: cn ? "运行中" : "Running"
+        case .waiting: cn ? "等待你" : "Needs you"
+        case .completed: cn ? "已完成" : "Completed"
+        }
+        let formatter = DateFormatter()
+        formatter.locale = text.language.locale
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        return [status, text.codexClientLastActive(formatter.string(from: session.lastActiveAt)), session.folderName]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+private struct GeminiSessionRow: View {
+    let session: AntigravitySession
+    let text: AppText
+    let onOpen: (AntigravitySession) -> Void
+
+    private var cn: Bool { text.language == .simplifiedChinese }
+
+    var body: some View {
+        Button { onOpen(session) } label: {
+            HStack(spacing: 8) {
+                icon.frame(width: 18, height: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.title).font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
+                    Text(subtitle).font(.system(size: 12)).foregroundStyle(.tertiary).monospacedDigit().lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(.tertiary).frame(width: 20, height: 20)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            Color(nsColor: .separatorColor).opacity(0.10),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .buttonHelp(terminalProcess == nil ? (cn ? "在 Antigravity 中打开" : "Open in Antigravity") : text.openCLIProcessHelp)
+        .accessibilityLabel(session.title)
+    }
+
+    private var terminalProcess: CodexCLIProcess? {
+        if case let .terminal(process) = session.origin { return process }
+        return nil
+    }
+
+    @ViewBuilder
+    private var icon: some View {
+        if terminalProcess != nil {
+            Image(systemName: "terminal.fill").font(.system(size: 12)).foregroundStyle(.orange)
+        } else {
+            Circle().fill(statusColor).frame(width: 7, height: 7)
+        }
+    }
+
+    private var statusColor: Color {
+        switch session.status {
+        case .running: Color(red: 0.28, green: 0.48, blue: 0.96)
         case .waiting: .orange
         case .completed: .green
         }

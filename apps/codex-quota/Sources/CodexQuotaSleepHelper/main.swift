@@ -175,8 +175,12 @@ private final class SleepLeaseService: @unchecked Sendable {
 
     private func writeJournal(_ journal: Journal) throws {
         let destination = URL(fileURLWithPath: Configuration.journal)
-        try journal.data.write(to: destination, options: .atomic)
-        try setOwnerAndMode(destination.path, owner: 0, mode: 0o600)
+        let pending = destination.appendingPathExtension("pending")
+        defer { try? FileManager.default.removeItem(at: pending) }
+        try journal.data.write(to: pending, options: .atomic)
+        try setOwnerAndMode(pending.path, owner: 0, mode: 0o600)
+        // Publish only after the journal meets the recovery reader's checks.
+        guard rename(pending.path, destination.path) == 0 else { throw HelperError.unsafePath }
     }
 
     private func writeStatus(for lease: TaskSleepLease, active: Bool, sleepDisabled: Bool, success: Bool) throws {
@@ -189,9 +193,8 @@ private final class SleepLeaseService: @unchecked Sendable {
     @discardableResult
     private func setSleepDisabled(_ value: Bool) throws -> Bool {
         let current = try currentSleepDisabled()
-        if current != value {
-            try runFixed("/usr/bin/pmset", ["-a", "disablesleep", value ? "1" : "0"])
-        }
+        guard current != value else { return current }
+        try runFixed("/usr/bin/pmset", ["-a", "disablesleep", value ? "1" : "0"])
         let actual = try currentSleepDisabled()
         guard actual == value else { throw HelperError.commandFailed }
         return actual
@@ -204,9 +207,10 @@ private final class SleepLeaseService: @unchecked Sendable {
         let output = Pipe()
         process.standardOutput = output
         try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw HelperError.commandFailed }
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let text = String(decoding: data, as: UTF8.self)
         if let match = text.wholeMatch(of: /(?s).*SleepDisabled\s+(\d+).*/), let value = Int(match.1) {
             return value != 0
         }

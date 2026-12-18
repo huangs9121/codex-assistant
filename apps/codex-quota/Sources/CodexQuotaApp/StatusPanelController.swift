@@ -21,13 +21,19 @@ enum CodexCLIProcessOpenActionResult: Equatable { case opened, unavailable }
 final class StatusPanelModel: ObservableObject {
     @Published private(set) var snapshot: QuotaSnapshot?
     @Published private(set) var selectedQuotaProvider: QuotaProvider
+    @Published private(set) var statusBarProviders: [QuotaProvider]
     @Published private(set) var codexQuotaStatus = "正在读取额度…"
     @Published private(set) var codexQuotaDetail = ""
     @Published private(set) var claudeQuotaStatus = "正在读取额度…"
     @Published private(set) var claudeQuotaDetail = ""
     @Published private(set) var claudeQuotaStale = false
+    @Published private(set) var geminiQuotaStatus = "正在读取额度…"
+    @Published private(set) var geminiQuotaDetail = ""
+    @Published private(set) var geminiQuotaStale = false
+    @Published private(set) var geminiNeedsBridgeSetup = false
     @Published private(set) var codexSnapshot: QuotaSnapshot?
     @Published private(set) var claudeSnapshot: QuotaSnapshot?
+    @Published private(set) var geminiSnapshot: QuotaSnapshot?
     /// Island only: both providers beside the notch, one per side.
     @Published private(set) var islandDual: Bool
     @Published private(set) var islandDualLeft: QuotaProvider
@@ -35,14 +41,49 @@ final class StatusPanelModel: ObservableObject {
     private let defaults: UserDefaults
     var onQuotaProviderChange: (() -> Void)?
     var onRefreshQuota: (() -> Void)?
+    var onToggleStatusBarProvider: ((QuotaProvider) -> Void)?
+    var onRotateStatusBarProviders: (() -> Void)?
     /// Short line shown in the panel.
-    var quotaStatus: String { selectedQuotaProvider == .codex ? codexQuotaStatus : claudeQuotaStatus }
+    var quotaStatus: String {
+        quotaStatus(for: selectedQuotaProvider)
+    }
     /// Full explanation for settings and the panel line's help.
     var quotaDetail: String {
-        let detail = selectedQuotaProvider == .codex ? codexQuotaDetail : claudeQuotaDetail
-        return detail.isEmpty ? quotaStatus : detail
+        quotaDetail(for: selectedQuotaProvider)
     }
-    var quotaStale: Bool { selectedQuotaProvider == .claude && claudeQuotaStale }
+    var quotaStale: Bool {
+        isQuotaStale(for: selectedQuotaProvider)
+    }
+
+    func quotaStatus(for provider: QuotaProvider) -> String {
+        switch provider {
+        case .codex: codexQuotaStatus
+        case .claude: claudeQuotaStatus
+        case .gemini: geminiQuotaStatus
+        }
+    }
+
+    func quotaDetail(for provider: QuotaProvider) -> String {
+        let detail = switch provider {
+        case .codex: codexQuotaDetail
+        case .claude: claudeQuotaDetail
+        case .gemini: geminiQuotaDetail
+        }
+        return detail.isEmpty ? quotaStatus(for: provider) : detail
+    }
+
+    func isQuotaStale(for provider: QuotaProvider) -> Bool {
+        switch provider {
+        case .codex: false
+        case .claude: claudeQuotaStale
+        case .gemini: geminiQuotaStale
+        }
+    }
+
+    func latestDisplayedObservedAt() -> Date? {
+        let providers = statusBarProviders.isEmpty ? [selectedQuotaProvider] : statusBarProviders
+        return providers.compactMap { quotaSnapshot(for: $0)?.observedAt }.max()
+    }
     @Published private(set) var tasks: [TaskStatusSnapshot] = []
     @Published private(set) var desktopThreads: [CodexDesktopThreadSnapshot] = []
     @Published private(set) var desktopThreadGroups: [CodexDesktopThreadGroup] = []
@@ -51,6 +92,10 @@ final class StatusPanelModel: ObservableObject {
     @Published private(set) var claudeSessions: [ClaudeCodeSession] = []
     private var scannedClaudeSessions: [ClaudeCodeSession] = []
     private var hiddenClaudeSessionIDs: Set<String>
+    /// Antigravity (Gemini) sessions shown while Gemini is selected.
+    @Published private(set) var geminiSessions: [AntigravitySession] = []
+    private var scannedGeminiSessions: [AntigravitySession] = []
+    private var hiddenGeminiSessionIDs: Set<String>
     @Published private(set) var expandedDesktopThreadGroupIDs: Set<String>
     @Published private(set) var hasCompletedTasks = false
     @Published private(set) var showsResetForecast = false
@@ -85,24 +130,41 @@ final class StatusPanelModel: ObservableObject {
         notifyContentChange()
     }
 
+    let traffic: ShadowrocketTrafficController
     private let store: TaskStatusStore
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        traffic = ShadowrocketTrafficController(defaults: defaults)
         selectedQuotaProvider = QuotaProvider(rawValue: defaults.string(forKey: "selectedQuotaProvider") ?? "") ?? .codex
+        statusBarProviders = DisplayPreferences(defaults: defaults).statusBarProviders
         islandDual = defaults.bool(forKey: Self.islandDualKey)
-        islandDualLeft = QuotaProvider(rawValue: defaults.string(forKey: Self.islandDualLeftKey) ?? "") ?? .codex
+        let savedDualLeft = QuotaProvider(rawValue: defaults.string(forKey: Self.islandDualLeftKey) ?? "") ?? .codex
+        islandDualLeft = savedDualLeft == .claude ? .claude : .codex
         store = TaskStatusStore(defaults: defaults)
         expandedDesktopThreadGroupIDs = store.expandedDesktopThreadGroupIDs
         hiddenClaudeSessionIDs = Set(defaults.stringArray(forKey: Self.hiddenClaudeSessionsKey) ?? [])
+        hiddenGeminiSessionIDs = Set(defaults.stringArray(forKey: Self.hiddenGeminiSessionsKey) ?? [])
+        traffic.onResize = { [weak self] in self?.notifyContentChange() }
     }
 
     private static let hiddenClaudeSessionsKey = "hiddenClaudeSessionIDs"
+    private static let hiddenGeminiSessionsKey = "hiddenGeminiSessionIDs"
     private static let islandDualKey = "islandDualProviders"
     private static let islandDualLeftKey = "islandDualLeftProvider"
 
     func quotaSnapshot(for provider: QuotaProvider) -> QuotaSnapshot? {
-        provider == .codex ? codexSnapshot : claudeSnapshot
+        switch provider {
+        case .codex: codexSnapshot
+        case .claude: claudeSnapshot
+        case .gemini: geminiSnapshot
+        }
+    }
+
+    func updateStatusBarProviders(_ providers: [QuotaProvider]) {
+        guard !providers.isEmpty, statusBarProviders != providers else { return }
+        statusBarProviders = providers
+        notifyContentChange()
     }
 
     func setIslandDual(_ value: Bool) {
@@ -112,14 +174,16 @@ final class StatusPanelModel: ObservableObject {
     }
 
     func setIslandDualLeft(_ provider: QuotaProvider) {
-        islandDualLeft = provider
-        defaults.set(provider.rawValue, forKey: Self.islandDualLeftKey)
+        let normalized: QuotaProvider = provider == .claude ? .claude : .codex
+        islandDualLeft = normalized
+        defaults.set(normalized.rawValue, forKey: Self.islandDualLeftKey)
         onIslandLayoutChange?()
     }
 
     func swapIslandDualSides() { setIslandDualLeft(islandDualLeft == .codex ? .claude : .codex) }
 
     var canClearClaudeSessions: Bool { claudeSessions.contains { $0.status == .completed } }
+    var canClearGeminiSessions: Bool { geminiSessions.contains { $0.status == .completed } }
 
     func updateClaudeSessions(_ sessions: [ClaudeCodeSession]) {
         scannedClaudeSessions = sessions
@@ -147,6 +211,31 @@ final class StatusPanelModel: ObservableObject {
         notifyContentChange()
     }
 
+    func updateGeminiSessions(_ sessions: [AntigravitySession]) {
+        scannedGeminiSessions = sessions
+        let known = hiddenGeminiSessionIDs.intersection(sessions.map(\.id))
+        if known != hiddenGeminiSessionIDs { setHiddenGeminiSessionIDs(known) }
+        applyGeminiSessions()
+    }
+
+    /// Hides completed Antigravity sessions from this list only; Antigravity itself keeps them.
+    func hideCompletedGeminiSessions() {
+        setHiddenGeminiSessionIDs(hiddenGeminiSessionIDs.union(geminiSessions.filter { $0.status == .completed }.map(\.id)))
+        applyGeminiSessions()
+    }
+
+    private func setHiddenGeminiSessionIDs(_ ids: Set<String>) {
+        hiddenGeminiSessionIDs = ids
+        defaults.set(ids.sorted(), forKey: Self.hiddenGeminiSessionsKey)
+    }
+
+    private func applyGeminiSessions() {
+        let visible = AntigravitySessionParser.visible(scannedGeminiSessions, hiddenIDs: hiddenGeminiSessionIDs, limit: 10)
+        guard geminiSessions != visible else { return }
+        geminiSessions = visible
+        notifyContentChange()
+    }
+
     func update(snapshot: QuotaSnapshot?) {
         codexSnapshot = snapshot
         if selectedQuotaProvider == .codex { self.snapshot = snapshot }
@@ -162,6 +251,22 @@ final class StatusPanelModel: ObservableObject {
         notifyContentChange()
     }
 
+    func updateGemini(
+        snapshot: QuotaSnapshot?,
+        status: String,
+        detail: String = "",
+        stale: Bool = false,
+        needsBridgeSetup: Bool = false
+    ) {
+        geminiSnapshot = snapshot
+        geminiQuotaStatus = status
+        geminiQuotaDetail = detail
+        geminiQuotaStale = stale
+        geminiNeedsBridgeSetup = needsBridgeSetup
+        if selectedQuotaProvider == .gemini { self.snapshot = snapshot }
+        notifyContentChange()
+    }
+
     func updateCodexStatus(_ status: String, detail: String = "") {
         guard codexQuotaStatus != status || codexQuotaDetail != detail else { return }
         codexQuotaStatus = status
@@ -169,9 +274,12 @@ final class StatusPanelModel: ObservableObject {
     }
 
     func selectQuotaProvider(_ provider: QuotaProvider) {
+        guard displayMode != .island || provider != .gemini else { return }
         selectedQuotaProvider = provider
         defaults.set(provider.rawValue, forKey: "selectedQuotaProvider")
-        snapshot = provider == .codex ? codexSnapshot : claudeSnapshot
+        // Prior to explicit multi-selection the menu follows the selected provider.
+        updateStatusBarProviders(DisplayPreferences(defaults: defaults).statusBarProviders)
+        snapshot = quotaSnapshot(for: provider)
         notifyContentChange()
         onQuotaProviderChange?()
     }
@@ -243,8 +351,8 @@ final class StatusPanelModel: ObservableObject {
 
 @MainActor
 final class StatusPanelController: NSObject, NSPopoverDelegate {
-    /// The menu bar keeps the compact 1.4.5 panel; the island has its own wide layout.
-    static let panelWidth: CGFloat = 320
+    /// Compact width tailored for the stacked multi-platform quota overview cards.
+    static let panelWidth: CGFloat = 332
 
     private let popover = NSPopover()
     private let hostingController: NSHostingController<StatusPanelView>
@@ -270,7 +378,9 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
         onClearCompletedTasks: @escaping () -> Void,
         onClearFinishedThreads: @escaping () -> Void,
         onToggleSleep: @escaping () -> Void,
-        onOpenClaudeSession: @escaping (ClaudeCodeSession) -> Void
+        onOpenClaudeSession: @escaping (ClaudeCodeSession) -> Void,
+        onOpenGeminiSession: @escaping (AntigravitySession) -> Void = { _ in },
+        onOpenGeminiSettings: @escaping () -> Void = {}
     ) {
         self.model = model
         let panelPopover = popover
@@ -303,6 +413,14 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
                 onOpenClaudeSession: { session in
                     panelPopover.performClose(nil)
                     onOpenClaudeSession(session)
+                },
+                onOpenGeminiSession: { session in
+                    panelPopover.performClose(nil)
+                    onOpenGeminiSession(session)
+                },
+                onOpenGeminiSettings: {
+                    panelPopover.performClose(nil)
+                    onOpenGeminiSettings()
                 }
             )
         )
@@ -328,6 +446,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
             popover.performClose(nil)
             return
         }
+        model.traffic.refresh()
         model.tick()
         resizeToFit()
         statusButton = button
@@ -353,6 +472,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         removeClickMonitors()
+        model.traffic.setExpanded(false)
         stopCountdownTimer()
         statusButton?.highlight(false)
         statusButton = nil
