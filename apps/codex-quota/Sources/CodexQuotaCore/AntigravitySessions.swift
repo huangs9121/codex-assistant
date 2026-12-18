@@ -88,25 +88,25 @@ public enum AntigravitySessionParser {
             guard parts.count == 3, let pid = Int(parts[0]), parts[1] != "??" else { return nil }
             let args = parts[2].split(whereSeparator: { $0.isWhitespace })
             guard let executable = args.first, executable.split(separator: "/").last == "agy" else { return nil }
-            // Only the command position denotes a subcommand. A project name
-            // or an interactive prompt can itself contain "auth" or "update".
+            // ps flattens argument boundaries. A path with spaces can look
+            // like multiple positional words. Keep looking for explicit batch
+            // flags, but only treat the first positional word as a subcommand.
+            var commandPosition = true
             var options = args.dropFirst().makeIterator()
-            while let arg = options.next() {
+            scan: while let arg = options.next() {
                 let flag = arg.prefix(while: { $0 != "=" })
                 switch flag {
                 case "-p", "--print", "--prompt", "-h", "--help", "-v", "--version":
                     return nil
                 case "--project", "--model", "-m", "--mode", "--cwd", "--profile":
                     if !arg.contains("=") { _ = options.next() }
-                    continue
                 case "-i", "--prompt-interactive", "--":
-                    break
+                    break scan
                 case "usage", "version", "help", "login", "logout", "auth", "update":
-                    return nil
+                    if commandPosition { return nil }
                 default:
-                    if arg.hasPrefix("-") { continue }
+                    if !arg.hasPrefix("-") { commandPosition = false }
                 }
-                break
             }
             return CodexCLIProcess(pid: pid, tty: String(parts[1]))
         }

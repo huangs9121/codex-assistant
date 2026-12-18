@@ -71,6 +71,14 @@ public enum QuotaResetDetector {
 
         // Legacy state did not record which window supplied the cycle start.
         var cycles = previousState?.cyclesByDuration ?? [:]
+        if previousState?.poolHistoryByDuration == nil {
+            cycles = cycles.mapValues { cycle in
+                guard let id = cycle.poolID else { return cycle }
+                return QuotaResetCycle(
+                    start: cycle.start, isArmed: cycle.isArmed, poolID: GeminiUsageParser.legacyPoolID(id)
+                )
+            }
+        }
         var histories = previousState?.poolHistoryByDuration ?? [:]
         var latestReset: Date?
         for window in windows {

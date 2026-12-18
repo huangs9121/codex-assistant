@@ -168,6 +168,10 @@ enum AntigravitySessionTests {
           714 ttys013  /usr/local/bin/agy --project auth
           715 ttys014  agy -i please update the code
           716 ttys015  agy --mode=auto usage --json
+          717 ttys016  agy --cwd /tmp/My Project -p summarize
+          718 ttys017  agy --project My Project --print=hello
+          719 ttys018  agy --cwd /tmp/My Work --prompt summarize
+          720 ttys019  agy -i explain how to use -p
         """
         let found = AntigravitySessionParser.terminalProcesses(processList: ps)
         let session = AntigravitySessionParser.terminalSession(
@@ -176,7 +180,8 @@ enum AntigravitySessionTests {
             now: now
         )
         return found == [CodexCLIProcess(pid: 701, tty: "ttys001"), CodexCLIProcess(pid: 702, tty: "ttys002"),
-                         CodexCLIProcess(pid: 714, tty: "ttys013"), CodexCLIProcess(pid: 715, tty: "ttys014")]
+                         CodexCLIProcess(pid: 714, tty: "ttys013"), CodexCLIProcess(pid: 715, tty: "ttys014"),
+                         CodexCLIProcess(pid: 720, tty: "ttys019")]
             && session.title == "agy · 测试工程"
             && session.status == .running
             && session.origin == .terminal(CodexCLIProcess(pid: 701, tty: "ttys001"))

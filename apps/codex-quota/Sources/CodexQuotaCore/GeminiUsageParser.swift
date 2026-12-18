@@ -267,21 +267,53 @@ public enum GeminiUsageParser {
         }
 
         let isGemini = forceGeminiSpecific || loweredKey.contains("gemini") || loweredKey.contains("antigravity")
-        // The CLI id and statusLine map key identify the same pool even if only
-        // one of the two sources supplies model names or other metadata.
-        let stableID = [mapKey, object["id"] as? String, object["bucket"] as? String]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        let poolID = stableID ?? [groupName, key, object["model_group"] as? String, object["model"] as? String]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .joined(separator: "|")
+        // A map key such as "5h" describes a period, not the pool that
+        // supplied it. Only a specific id can be shared across both sources.
+        let ids = [mapKey, object["id"] as? String, object["bucket"] as? String]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && !isWindowLabel($0) }
+        let poolID: String
+        if !ids.isEmpty {
+            // Conflicting identifiers must not inherit either pool's baseline.
+            poolID = Set(ids).sorted().joined(separator: "|")
+        } else if let model = (object["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !model.isEmpty {
+            // A generic period plus a model identifies the same pool with or
+            // without the CLI-only group label. Duration is tracked separately.
+            poolID = model
+        } else {
+            poolID = [groupName, key, object["model_group"] as? String]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .joined(separator: "|")
+        }
         return CandidateWindow(
-            key: poolID.lowercased(),
+            key: poolID,
             usedPercent: usedPercent,
             resetsAt: resetsAt,
             windowDuration: duration,
             isGeminiSpecific: isGemini
         )
+    }
+
+    private static func isWindowLabel(_ id: String) -> Bool {
+        let label = id.filter { $0.isLetter || $0.isNumber }
+        switch label {
+        case "5h", "5hour", "5hours", "fivehour", "fivehours", "rolling", "session",
+             "weekly", "week", "7d", "7day", "7days", "sevenday", "sevendays":
+            return true
+        default:
+            return false
+        }
+    }
+
+    // Earlier snapshots appended optional group and model metadata to the id.
+    // Strip it only if every part is consistent with that specific pool.
+    static func legacyPoolID(_ id: String) -> String {
+        let parts = id.components(separatedBy: "|")
+        guard (2...3).contains(parts.count), let base = parts.first, !base.isEmpty, !isWindowLabel(base),
+              parts.dropFirst().allSatisfy({ !$0.isEmpty && (base == $0 || base.hasPrefix($0 + "-")) })
+        else { return id }
+        return base
     }
 
     private static func isForeignProviderBucket(_ label: String) -> Bool {
