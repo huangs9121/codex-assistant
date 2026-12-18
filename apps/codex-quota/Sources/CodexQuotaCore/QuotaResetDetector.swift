@@ -3,11 +3,26 @@ import Foundation
 public struct QuotaResetNotificationState: Codable, Equatable, Sendable {
     public let lastObservedCycleStart: Date?
     public let isArmed: Bool
+    fileprivate let cyclesByDuration: [TimeInterval: QuotaResetCycle]?
 
     public init(lastObservedCycleStart: Date?, isArmed: Bool) {
+        self.init(lastObservedCycleStart: lastObservedCycleStart, isArmed: isArmed, cyclesByDuration: nil)
+    }
+
+    fileprivate init(
+        lastObservedCycleStart: Date?,
+        isArmed: Bool,
+        cyclesByDuration: [TimeInterval: QuotaResetCycle]?
+    ) {
         self.lastObservedCycleStart = lastObservedCycleStart
         self.isArmed = isArmed
+        self.cyclesByDuration = cyclesByDuration
     }
+}
+
+private struct QuotaResetCycle: Codable, Equatable, Sendable {
+    let start: Date?
+    let isArmed: Bool
 }
 
 public struct QuotaResetDetection: Equatable, Sendable {
@@ -30,50 +45,51 @@ public enum QuotaResetDetector {
         _ snapshot: QuotaSnapshot,
         state previousState: QuotaResetNotificationState?
     ) -> QuotaResetDetection {
-        let currentCycleStart = snapshot.windowStartedAt
-        guard let previousState else {
-            return QuotaResetDetection(
-                state: QuotaResetNotificationState(
-                    lastObservedCycleStart: currentCycleStart,
-                    isArmed: snapshot.remainingPercent < 100
-                ),
-                cycleStartToNotify: nil
-            )
-        }
-
-        let latestCycleStart = latest(
-            previousState.lastObservedCycleStart,
-            currentCycleStart
+        let primary = (
+            duration: snapshot.windowDuration,
+            cycleStart: snapshot.windowStartedAt,
+            hasUsage: snapshot.remainingPercent < 100
         )
-        let hasNewCycle: Bool
-        if
-            let previousCycleStart = previousState.lastObservedCycleStart,
-            let currentCycleStart
+        var windows = [primary]
+        if let secondary = snapshot.secondaryWindow,
+           let duration = secondary.windowDuration, duration.isFinite, duration > 0,
+           duration != primary.duration
         {
-            hasNewCycle = currentCycleStart.timeIntervalSince(
-                previousCycleStart
-            ) > sameCycleTimestampTolerance
-        } else {
-            hasNewCycle = false
+            let cycleStart = secondary.resetsAt?.addingTimeInterval(-duration)
+            windows.append((duration, cycleStart, secondary.usedPercent > 0.5))
         }
 
-        if previousState.isArmed, hasNewCycle {
-            return QuotaResetDetection(
-                state: QuotaResetNotificationState(
-                    lastObservedCycleStart: latestCycleStart,
-                    isArmed: false
-                ),
-                cycleStartToNotify: currentCycleStart
-            )
+        // Legacy state did not record which window supplied the cycle start.
+        var cycles = previousState?.cyclesByDuration ?? [:]
+        var latestReset: Date?
+        for window in windows {
+            guard let duration = window.duration, duration.isFinite, duration > 0 else { continue }
+            let old = cycles[duration]
+            let drift = old?.start.flatMap { start in window.cycleStart?.timeIntervalSince(start) }
+            if let drift, drift < -sameCycleTimestampTolerance { continue }
+
+            if old?.isArmed == true,
+               let drift, drift > sameCycleTimestampTolerance,
+               let cycleStart = window.cycleStart
+            {
+                cycles[duration] = QuotaResetCycle(start: cycleStart, isArmed: false)
+                latestReset = latest(latestReset, cycleStart)
+            } else {
+                cycles[duration] = QuotaResetCycle(
+                    start: latest(old?.start, window.cycleStart),
+                    isArmed: old?.isArmed == true || window.hasUsage
+                )
+            }
         }
 
+        let primaryCycle = primary.duration.flatMap { cycles[$0] }
         return QuotaResetDetection(
             state: QuotaResetNotificationState(
-                lastObservedCycleStart: latestCycleStart,
-                isArmed: previousState.isArmed
-                    || snapshot.remainingPercent < 100
+                lastObservedCycleStart: primaryCycle?.start,
+                isArmed: primaryCycle?.isArmed ?? primary.hasUsage,
+                cyclesByDuration: cycles
             ),
-            cycleStartToNotify: nil
+            cycleStartToNotify: latestReset
         )
     }
 

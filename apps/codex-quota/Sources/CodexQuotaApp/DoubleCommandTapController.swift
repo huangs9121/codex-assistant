@@ -7,22 +7,41 @@ import Foundation
 final class DoubleCommandTapController {
     static let isEnabledDefaultsKey = "doubleCommandTapEnabled"
     static let rulesDefaultsKey = "globalKeyMappingRules"
+    static let appliedHIDMappingsDefaultsKey = "appliedHIDKeyMappings"
     static let syntheticEventMarker = SystemActionRunner.syntheticEventMarker
     private let defaults: UserDefaults
     private let eventSink: ((CGEvent) -> Void)?
+    private let hidBackend: HIDKeyMappingBackend
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var isStartedForTesting = false
     private var sequences: [UUID: ModifierTapSequence] = [:]
     private var pressedModifierKeyCodes = Set<CGKeyCode>()
     private var engine = KeyMappingEngine()
     private var isRecording = false
+    private var ownedHIDMappings: [HIDKeyMappingPair] = []
+    private(set) var activeHIDMappings: [HIDKeyMappingPair] = []
     private(set) var rules: [KeyMappingRule] = []
 
-    init(defaults: UserDefaults = .standard, eventSink: ((CGEvent) -> Void)? = nil) {
+    init(defaults: UserDefaults = .standard,
+         eventSink: ((CGEvent) -> Void)? = nil,
+         hidBackend: HIDKeyMappingBackend = SystemHIDKeyMappingBackend()) {
         self.defaults = defaults
         self.eventSink = eventSink
+        self.hidBackend = hidBackend
         rules = Self.loadRules(from: defaults)
+        ownedHIDMappings = Self.loadOwnedHIDMappings(from: defaults)
         resetSequences()
+        hidBackend.setOnEnvironmentChange { [weak self] in
+            self?.reapplyHIDMappingsAfterEnvironmentChange()
+        }
+        if !isEnabled && !ownedHIDMappings.isEmpty {
+            syncHIDMappings()
+        }
+    }
+
+    deinit {
+        hidBackend.setOnEnvironmentChange(nil)
     }
     var isEnabled: Bool {
         get { defaults.bool(forKey: Self.isEnabledDefaultsKey) }
@@ -37,7 +56,7 @@ final class DoubleCommandTapController {
         DoubleCommandTapPermissionStatus(inputMonitoringAuthorized: isInputMonitoringTrusted,
                                          accessibilityAuthorized: isAccessibilityTrusted)
     }
-    var isRunning: Bool { eventTap != nil }
+    var isRunning: Bool { eventTap != nil || isStartedForTesting }
 
     static func loadRules(from defaults: UserDefaults) -> [KeyMappingRule] {
         if let data = defaults.data(forKey: rulesDefaultsKey) {
@@ -59,6 +78,12 @@ final class DoubleCommandTapController {
     func reloadGesture() {
         rules = Self.loadRules(from: defaults)
         resetSequences()
+        syncHIDMappings()
+    }
+    func startForTesting() {
+        guard isEnabled else { stop(); return }
+        isStartedForTesting = true
+        syncHIDMappings(force: true)
     }
     private var activeRules: [KeyMappingRule] {
         rules.reduce(into: []) { selected, rule in
@@ -70,26 +95,36 @@ final class DoubleCommandTapController {
     @discardableResult
     func startIfPermitted() -> Bool {
         guard isEnabled, permissionStatus == .running else { stop(); return false }
-        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true); return true }
+        if let eventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: true)
+            syncHIDMappings(force: true)
+            return true
+        }
         guard let tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: Self.eventMask, callback: Self.handleEvent,
-            userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+            userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            syncHIDMappings()
+            return false
+        }
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         eventTap = tap; runLoopSource = source
+        syncHIDMappings(force: true)
         return true
     }
     func stop() {
         releaseMappedKeys()
         if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
         if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes) }
-        eventTap = nil; runLoopSource = nil
+        eventTap = nil; runLoopSource = nil; isStartedForTesting = false
         resetSequences()
+        syncHIDMappings()
     }
     func setRecording(_ recording: Bool) {
         isRecording = recording
         releaseMappedKeys()
         resetSequences()
+        syncHIDMappings()
     }
     func requestAccessibilityPermission() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -145,12 +180,10 @@ final class DoubleCommandTapController {
                 if target.isFunctionKey {
                     // Fn is a flagsChanged event, not a printable key. Repeats must not retrigger it.
                     if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return nil }
-                    event.type = .flagsChanged
-                    event.setIntegerValueField(.keyboardEventKeycode, value: 63)
-                    event.flags = (type == .keyDown || isMappedFunctionHeld || pressedModifierKeyCodes.contains(63)) ? .maskSecondaryFn : []
-                    event.keyboardSetUnicodeString(stringLength: 0, unicodeString: [])
-                    event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
-                    return Unmanaged.passUnretained(event)
+                    // Emit a fresh flagsChanged event at the head of the HID event tap rather than
+                    // mutating a keyDown/keyUp event's type in place, which macOS and upstream taps ignore.
+                    post(target, keyDown: type == .keyDown)
+                    return nil
                 }
                 event.setIntegerValueField(.keyboardEventKeycode, value: Int64(target.keyCode))
                 event.flags = CGEventFlags(rawValue: target.flags)
@@ -201,15 +234,71 @@ final class DoubleCommandTapController {
             if keyDown { SystemActionRunner.run(action, eventSink: eventSink) }
             return
         }
+        if shortcut.isFunctionKey {
+            let source = CGEventSource(stateID: .hidSystemState)
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: shortcut.keyCode, keyDown: keyDown) else { return }
+            event.type = .flagsChanged
+            event.flags = (keyDown || isMappedFunctionHeld || pressedModifierKeyCodes.contains(63)) ? .maskSecondaryFn : []
+            event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
+            if let eventSink { eventSink(event) }
+            else { event.post(tap: .cghidEventTap) }
+            return
+        }
         guard let event = CGEvent(keyboardEventSource: nil, virtualKey: shortcut.keyCode, keyDown: keyDown) else { return }
         event.flags = CGEventFlags(rawValue: shortcut.flags)
-        if shortcut.isFunctionKey {
-            event.type = .flagsChanged
-            event.flags = (keyDown || pressedModifierKeyCodes.contains(63)) ? .maskSecondaryFn : []
-        }
         event.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventMarker)
         if let eventSink { eventSink(event) }
         else { event.post(tap: .cghidEventTap) }
+    }
+    private static func loadOwnedHIDMappings(from defaults: UserDefaults) -> [HIDKeyMappingPair] {
+        guard let data = defaults.data(forKey: appliedHIDMappingsDefaultsKey) else { return [] }
+        return (try? JSONDecoder().decode([HIDKeyMappingPair].self, from: data)) ?? []
+    }
+    private func saveOwnedHIDMappings(_ mappings: [HIDKeyMappingPair]) {
+        if mappings.isEmpty {
+            defaults.removeObject(forKey: Self.appliedHIDMappingsDefaultsKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(mappings) {
+            defaults.set(data, forKey: Self.appliedHIDMappingsDefaultsKey)
+        }
+    }
+    private func syncHIDMappings(force: Bool = false) {
+        let shouldApply = isEnabled && isRunning && !isRecording
+        let desired = shouldApply ? HIDKeyMapping.desiredMappings(for: activeRules) : []
+        guard !desired.isEmpty || !ownedHIDMappings.isEmpty,
+              let existing = hidBackend.readMappings(),
+              Set(existing.map(\.sourceUsage)).count == existing.count else {
+            // Never rebuild an unreadable or ambiguous system table from our own rules.
+            activeHIDMappings = []
+            return
+        }
+        // Even an identical pair already installed by another app belongs to it.
+        let previous = Set(ownedHIDMappings)
+        let reserved = Set(existing.filter { !previous.contains($0) }.map(\.sourceUsage))
+        let owned = desired.filter { !reserved.contains($0.sourceUsage) }
+        let merged = HIDKeyMapping.mergedSystemMappings(
+            existing: existing,
+            previouslyOwned: ownedHIDMappings,
+            desired: owned
+        )
+        if merged != existing || (force && !owned.isEmpty) {
+            guard hidBackend.writeMappings(merged) else {
+                activeHIDMappings = []
+                return
+            }
+        }
+        activeHIDMappings = desired.filter { merged.contains($0) }
+        if ownedHIDMappings != owned {
+            ownedHIDMappings = owned
+            saveOwnedHIDMappings(owned)
+        }
+    }
+    private func reapplyHIDMappingsAfterEnvironmentChange() {
+        guard isEnabled, isRunning, !isRecording else { return }
+        let desired = HIDKeyMapping.desiredMappings(for: activeRules)
+        guard !desired.isEmpty else { return }
+        syncHIDMappings(force: true)
     }
     private static let handleEvent: CGEventTapCallBack = { _, type, event, userInfo in
         guard let userInfo else { return Unmanaged.passUnretained(event) }

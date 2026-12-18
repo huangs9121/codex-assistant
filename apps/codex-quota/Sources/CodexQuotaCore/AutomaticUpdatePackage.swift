@@ -72,7 +72,7 @@ public enum AutomaticUpdatePackage {
             throw ValidationError.unsafeArchive
         }
         let appURL = rootItems[0]
-        guard try containsNoSymbolicLinks(in: appURL) else {
+        guard containsNoSymbolicLinks(in: appURL) else {
             throw ValidationError.unsafeArchive
         }
 
@@ -123,23 +123,34 @@ public enum AutomaticUpdatePackage {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func containsNoSymbolicLinks(in rootURL: URL) throws -> Bool {
-        let keys: [URLResourceKey] = [.isSymbolicLinkKey]
+    private static func containsNoSymbolicLinks(in rootURL: URL) -> Bool {
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey]
+        guard let root = try? rootURL.resourceValues(forKeys: keys.union([.isDirectoryKey])),
+              root.isDirectory == true,
+              root.isSymbolicLink == false else {
+            return false
+        }
+
+        var enumerationFailed = false
         guard let enumerator = FileManager.default.enumerator(
             at: rootURL,
-            includingPropertiesForKeys: keys,
+            includingPropertiesForKeys: Array(keys),
             options: [],
-            errorHandler: { _, _ in false }
+            errorHandler: { _, _ in
+                enumerationFailed = true
+                return false
+            }
         ) else {
             return false
         }
-        for case let url as URL in enumerator {
-            let values = try url.resourceValues(forKeys: Set(keys))
-            if values.isSymbolicLink == true {
+        for entry in enumerator {
+            guard let url = entry as? URL,
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isSymbolicLink == false else {
                 return false
             }
         }
-        return true
+        return !enumerationFailed
     }
 
     private static func run(_ executable: String, arguments: [String]) -> Bool {

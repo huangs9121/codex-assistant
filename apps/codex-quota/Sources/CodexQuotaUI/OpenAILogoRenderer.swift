@@ -9,15 +9,16 @@ public enum OpenAILogoRenderer {
     </svg>
     """
 
-    public static func image() -> NSImage {
+    public static func image(size: CGFloat = 17) -> NSImage {
         let source = NSImage(data: Data(blossomSVG.utf8))!
-        let renderedWidth: CGFloat = 15
+        let inset: CGFloat = size >= 16 ? 1 : 0.4
+        let renderedWidth = max(1, size - inset * 2)
         let renderedHeight = renderedWidth * 264.812 / 267.198
-        let image = NSImage(size: NSSize(width: 17, height: 17), flipped: false) { _ in
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { _ in
             source.draw(
                 in: NSRect(
-                    x: 1,
-                    y: (17 - renderedHeight) / 2,
+                    x: (size - renderedWidth) / 2,
+                    y: (size - renderedHeight) / 2,
                     width: renderedWidth,
                     height: renderedHeight
                 ),

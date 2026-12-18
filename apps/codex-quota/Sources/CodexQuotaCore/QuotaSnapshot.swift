@@ -3,8 +3,15 @@ import Foundation
 public enum QuotaProvider: String, CaseIterable, Sendable {
     case codex
     case claude
+    case gemini
 
-    public var title: String { self == .codex ? "Codex" : "Claude" }
+    public var title: String {
+        switch self {
+        case .codex: "Codex"
+        case .claude: "Claude"
+        case .gemini: "Gemini"
+        }
+    }
 }
 
 public struct QuotaWindow: Equatable, Sendable {

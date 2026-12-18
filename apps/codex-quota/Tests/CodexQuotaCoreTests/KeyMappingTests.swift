@@ -68,6 +68,35 @@ enum KeyMappingTests {
             let rules = [rule, KeyMappingRule(trigger: .modifierTap(keyCodes: [55], tapCount: 2), target: target, note: "Codex"), .init()]
             guard let data = try? JSONEncoder().encode(rules) else { return false }
             return (try? JSONDecoder().decode([KeyMappingRule].self, from: data)) == rules
+        }),
+        ("HID planner selects unmodified single-key to Fn rules including Menu", {
+            let menuToFn = KeyMappingRule(trigger: .shortcut(.init(keyCode: 110, flags: 0)), target: .init(keyCode: 63, flags: 0))
+            let chordToFn = KeyMappingRule(trigger: .shortcut(.init(keyCode: 46, flags: KeyboardShortcut.controlFlag)), target: .init(keyCode: 63, flags: 0))
+            let disabled = KeyMappingRule(trigger: .shortcut(.init(keyCode: 111, flags: 0)), target: .init(keyCode: 63, flags: 0), isEnabled: false)
+            let expected = [HIDKeyMappingPair(sourceUsage: 0x7_0000_0065, destinationUsage: 0xFF_0000_0003)]
+            return HIDKeyMapping.hidUsage(forKeyCode: 110) == 0x7_0000_0065
+                && HIDKeyMapping.hidUsage(forKeyCode: 63) == 0xFF_0000_0003
+                && HIDKeyMapping.desiredMappings(for: [menuToFn, chordToFn, disabled, rule]) == expected
+        }),
+        ("HID planner skips keys shared with modified shortcuts or chained Fn tap rules", {
+            let menuToFn = KeyMappingRule(trigger: .shortcut(.init(keyCode: 110, flags: 0)), target: .init(keyCode: 63, flags: 0))
+            let cmdMenu = KeyMappingRule(trigger: .shortcut(.init(keyCode: 110, flags: KeyboardShortcut.commandFlag)), target: target)
+            let fnTap = KeyMappingRule(trigger: .modifierTap(keyCodes: [63], tapCount: 1), target: target)
+            return HIDKeyMapping.desiredMappings(for: [menuToFn, cmdMenu]).isEmpty
+                && HIDKeyMapping.desiredMappings(for: [menuToFn, fnTap]).isEmpty
+        }),
+        ("HID merge preserves third-party mappings while updating and clearing owned entries", {
+            let thirdParty = HIDKeyMappingPair(sourceUsage: 0x7_0000_0039, destinationUsage: 0x7_0000_0029)
+            let menuToFn = HIDKeyMappingPair(sourceUsage: 0x7_0000_0065, destinationUsage: 0xFF_0000_0003)
+            let f12ToFn = HIDKeyMappingPair(sourceUsage: 0x7_0000_0045, destinationUsage: 0xFF_0000_0003)
+            let applied = HIDKeyMapping.mergedSystemMappings(existing: [thirdParty], previouslyOwned: [], desired: [menuToFn])
+            let updated = HIDKeyMapping.mergedSystemMappings(existing: applied, previouslyOwned: [menuToFn], desired: [f12ToFn])
+            let idempotent = HIDKeyMapping.mergedSystemMappings(existing: updated, previouslyOwned: [f12ToFn], desired: [f12ToFn])
+            let cleared = HIDKeyMapping.mergedSystemMappings(existing: idempotent, previouslyOwned: [f12ToFn], desired: [])
+            return applied == [thirdParty, menuToFn]
+                && updated == [thirdParty, f12ToFn]
+                && idempotent == [thirdParty, f12ToFn]
+                && cleared == [thirdParty]
         })
     ] }
 }

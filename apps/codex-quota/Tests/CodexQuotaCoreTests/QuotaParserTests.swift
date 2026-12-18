@@ -66,6 +66,9 @@ enum QuotaParserTests {
             ("missing reset keeps snapshot valid", testMissingReset),
             ("invalid reset keeps snapshot valid", testInvalidReset),
             ("boolean reset is rejected", testBooleanReset),
+            ("numeric resets at the Unix epoch and one second are accepted", testSmallNumericResets),
+            ("boolean usage cannot become a quota reading", testBooleanUsage),
+            ("overflowing durations are omitted in both quota sources", testOverflowingWindowDuration),
             ("huge reset is rejected", testHugeReset),
             ("negative reset is rejected", testNegativeReset),
             ("equal usage chooses primary reset", testEqualUsageChoosesPrimaryReset),
@@ -101,6 +104,7 @@ enum QuotaParserTests {
             ("tail search expands beyond sixty-four KiB", testTailSearchExpansion),
             ("equal modification dates use stable path tie-break", testStableTopFiftyTieBreak),
             ("corrupt file is skipped", testCorruptFileIsSkipped),
+            ("malformed UTF-8 JSONL lines do not discard valid events", testMalformedUTF8LineIsSkipped),
             ("renderer shows unknown quota", testRendererUnknown),
             ("renderer shows empty bar at zero", testRendererZero),
             ("renderer shows six filled segments at sixty", testRendererSixty),
@@ -188,6 +192,7 @@ enum QuotaParserTests {
             ("update prompt policy normalizes semantic versions", testUpdatePromptPolicy),
             ("update preferences persist typed optional values", testUpdatePreferences),
             ("quota reset detector suppresses same-cycle timestamp drift", testQuotaResetDetector),
+            ("quota resets follow each window when primary and secondary swap", testQuotaResetFollowsWindow),
             ("quota cycle notification state persists", testQuotaCycleNotificationPreferences),
             ("OpenAI logo is a centered template glyph with safe margins", testOpenAILogoRendering),
             ("status presentation supports every style identity and reset combination", testStatusPresentationMatrix),
@@ -223,6 +228,10 @@ enum QuotaParserTests {
             + KeyMappingTests.all.map { ($0.name, $0.run) }
             + ClaudeUsageTests.all
             + ClaudeCodeSessionTests.all
+            + GeminiUsageTests.all
+            + SubscriptionTrafficTests.all
+            + ShadowrocketStoreTests.all
+            + AntigravitySessionTests.all
             + CodexResetCalendarTests.all
 
         var failureCount = 0
@@ -432,6 +441,38 @@ enum QuotaParserTests {
         ))
         return expect(snapshot?.remainingPercent, equals: 60)
             && expect(snapshot?.resetsAt, equals: nil)
+    }
+
+    private static func testSmallNumericResets() -> Bool {
+        (0...1).allSatisfy { seconds in
+            let snapshot = QuotaParser.snapshot(from: tokenCountLine(primary: 40, primaryReset: seconds))
+            return snapshot?.resetsAt == Date(timeIntervalSince1970: Double(seconds))
+        }
+    }
+
+    private static func testBooleanUsage() -> Bool {
+        let invalid = """
+        {"timestamp":"2026-07-14T08:30:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":false}}}}
+        """
+        let validSecondary = """
+        {"timestamp":"2026-07-14T08:30:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":true},"secondary":{"used_percent":40}}}}
+        """
+        let snapshot = QuotaParser.snapshot(from: validSecondary)
+        return QuotaParser.snapshot(from: invalid) == nil
+            && snapshot?.remainingPercent == 60
+            && snapshot?.secondaryWindow == nil
+    }
+
+    private static func testOverflowingWindowDuration() -> Bool {
+        let log = QuotaParser.snapshot(from: tokenCountLine(primary: 40, primaryWindowMinutes: 1e308))
+        let account = AccountRateLimitsParser.snapshot(from: jsonData([
+            "result": ["rateLimits": [
+                "limitId": "codex",
+                "primary": ["usedPercent": 40, "windowDurationMins": 1e308]
+            ]]
+        ]))
+        return log?.remainingPercent == 60 && log?.windowDuration == nil
+            && account?.remainingPercent == 60 && account?.windowDuration == nil
     }
 
     private static func testHugeReset() -> Bool {
@@ -995,6 +1036,21 @@ enum QuotaParserTests {
                 QuotaStore().latestSnapshot(in: root)?.remainingPercent,
                 equals: 85
             )
+        }
+    }
+
+    private static func testMalformedUTF8LineIsSkipped() -> Bool {
+        withTemporaryDirectory { root in
+            let valid = tokenCountLine(primary: 35, timestamp: "2026-07-14T12:03:00Z")
+            let newer = tokenCountLine(primary: 85, timestamp: "2026-07-14T12:04:00Z")
+            var contents = Data((valid + "\r\n" + newer.dropLast() + ",\"comment\":\"").utf8)
+            contents.append(0xFF)
+            contents.append(contentsOf: "\"}\n".utf8)
+            contents.append(contentsOf: [0xF0, 0x9F])
+            guard write(contents, to: root.appendingPathComponent("mixed.jsonl")) else {
+                return false
+            }
+            return QuotaStore().latestSnapshot(in: root)?.remainingPercent == 65
         }
     }
 
@@ -2169,6 +2225,51 @@ enum QuotaParserTests {
             && driftSuppressed.state.isArmed
             && nextDetected.cycleStartToNotify == nextCycleStart
             && !nextDetected.state.isArmed
+    }
+
+    private static func testQuotaResetFollowsWindow() -> Bool {
+        let week: TimeInterval = 7 * 24 * 3_600
+        let fiveHours: TimeInterval = 5 * 3_600
+        let weeklyStart = Date(timeIntervalSince1970: 200_000)
+        let sessionStart = Date(timeIntervalSince1970: 300_000)
+        let now = Date(timeIntervalSince1970: 310_000)
+        let weeklyFirst = QuotaSnapshot(
+            remainingPercent: 30, observedAt: now,
+            resetsAt: weeklyStart.addingTimeInterval(week), windowDuration: week,
+            secondaryWindow: QuotaWindow(usedPercent: 60,
+                resetsAt: sessionStart.addingTimeInterval(fiveHours), windowDuration: fiveHours)
+        )
+        func sessionFirst(weeklyStart: Date, weeklyUsed: Double) -> QuotaSnapshot {
+            QuotaSnapshot(
+                remainingPercent: 20, observedAt: now.addingTimeInterval(5),
+                resetsAt: sessionStart.addingTimeInterval(fiveHours), windowDuration: fiveHours,
+                secondaryWindow: QuotaWindow(usedPercent: weeklyUsed,
+                    resetsAt: weeklyStart.addingTimeInterval(week), windowDuration: week)
+            )
+        }
+
+        let legacy = Data(#"{"lastObservedCycleStart":-978107200,"isArmed":true}"#.utf8)
+        guard let oldState = try? JSONDecoder().decode(QuotaResetNotificationState.self, from: legacy) else {
+            return false
+        }
+        let first = QuotaResetDetector.evaluate(weeklyFirst, state: oldState)
+        let swapped = QuotaResetDetector.evaluate(
+            sessionFirst(weeklyStart: weeklyStart, weeklyUsed: 70), state: first.state
+        )
+        let newWeeklyStart = weeklyStart.addingTimeInterval(1_000)
+        let newCycle = sessionFirst(weeklyStart: newWeeklyStart, weeklyUsed: 0)
+        guard let encoded = try? JSONEncoder().encode(swapped.state),
+              let restored = try? JSONDecoder().decode(QuotaResetNotificationState.self, from: encoded)
+        else {
+            return false
+        }
+        let weeklyReset = QuotaResetDetector.evaluate(newCycle, state: restored)
+        let repeated = QuotaResetDetector.evaluate(newCycle, state: weeklyReset.state)
+
+        return first.cycleStartToNotify == nil
+            && swapped.cycleStartToNotify == nil
+            && weeklyReset.cycleStartToNotify == newWeeklyStart
+            && repeated.cycleStartToNotify == nil
     }
 
     private static func testQuotaCycleNotificationPreferences() -> Bool {

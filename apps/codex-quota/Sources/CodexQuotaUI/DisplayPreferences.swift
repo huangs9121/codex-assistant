@@ -6,6 +6,7 @@ public struct DisplayPreferences {
     public static let batteryStyleKey = "batteryStyle"
     public static let showsCodexLabelKey = "showsCodexLabel"
     public static let statusIdentityModeKey = "statusIdentityMode"
+    public static let statusBarProvidersKey = "statusBarProviders"
     public static let showsResetForecastKey = "showsResetForecast"
     public static let showsResetCountdownInStatusBarKey = "showsResetCountdownInStatusBar"
     public static let hasShownAutoRefreshNoticeKey = "hasShownAutoRefreshNotice"
@@ -91,6 +92,63 @@ public struct DisplayPreferences {
     public var showsResetForecast: Bool {
         get { defaults.bool(forKey: Self.showsResetForecastKey) }
         set { defaults.set(newValue, forKey: Self.showsResetForecastKey) }
+    }
+
+    /// Providers simultaneously shown in the top menu bar, preserving user order.
+    /// Defaults to the single selected provider for backward compatibility, and always retains at least one item.
+    public var statusBarProviders: [QuotaProvider] {
+        get {
+            if let rawValues = defaults.stringArray(forKey: Self.statusBarProvidersKey) {
+                let normalized = Self.normalizeStatusBarProviders(
+                    rawValues.compactMap(QuotaProvider.init(rawValue:))
+                )
+                if !normalized.isEmpty {
+                    return normalized
+                }
+            }
+            let selected = QuotaProvider(
+                rawValue: defaults.string(forKey: "selectedQuotaProvider") ?? ""
+            ) ?? .codex
+            return [selected]
+        }
+        set {
+            let normalized = Self.normalizeStatusBarProviders(newValue)
+            guard !normalized.isEmpty else { return }
+            defaults.set(normalized.map(\.rawValue), forKey: Self.statusBarProvidersKey)
+        }
+    }
+
+    @discardableResult
+    public mutating func toggleStatusBarProvider(_ provider: QuotaProvider) -> [QuotaProvider] {
+        var current = statusBarProviders
+        if current.contains(provider) {
+            guard current.count > 1 else { return current }
+            current.removeAll { $0 == provider }
+        } else {
+            current.append(provider)
+        }
+        statusBarProviders = current
+        return statusBarProviders
+    }
+
+    /// Rotates the display order of enabled menu bar providers (swapping top/bottom when two are enabled).
+    @discardableResult
+    public mutating func rotateStatusBarProviders() -> [QuotaProvider] {
+        var current = statusBarProviders
+        guard current.count > 1 else { return current }
+        let first = current.removeFirst()
+        current.append(first)
+        statusBarProviders = current
+        return statusBarProviders
+    }
+
+    private static func normalizeStatusBarProviders(_ providers: [QuotaProvider]) -> [QuotaProvider] {
+        var seen = Set<QuotaProvider>()
+        var ordered: [QuotaProvider] = []
+        for provider in providers where seen.insert(provider).inserted {
+            ordered.append(provider)
+        }
+        return ordered
     }
 
     public var hasShownAutoRefreshNotice: Bool {

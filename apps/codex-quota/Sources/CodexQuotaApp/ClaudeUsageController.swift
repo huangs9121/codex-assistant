@@ -1,4 +1,5 @@
 import CodexQuotaCore
+import Darwin
 import Foundation
 import Security
 
@@ -90,16 +91,11 @@ private enum ClaudeCLIUsageClient {
         and certificate leaf[subject.OU] = "Q6L2SF6YDW"
         """
 
-    private struct Output: Sendable {
-        let status: Int32
-        let data: Data
-    }
-
     static func fetch() -> Swift.Result<QuotaSnapshot, ClaudeUsageController.Failure> {
         guard let cli = locate() else { return .failure(.cliMissing) }
         var planName: String?
         if case .success(let output) = run(cli, ["auth", "status"], timeout: 10),
-           let status = ClaudeUsageParser.cliAuthStatus(from: output.data) {
+           let status = ClaudeUsageParser.cliAuthStatus(from: output) {
             guard status.loggedIn else { return .failure(.notLoggedIn) }
             planName = status.planName
         }
@@ -108,7 +104,7 @@ private enum ClaudeCLIUsageClient {
             return .failure(failure)
         case .success(let output):
             // Never log this output: it can include account and local session details.
-            let text = String(decoding: output.data, as: UTF8.self)
+            let text = String(decoding: output, as: UTF8.self)
             if let snapshot = ClaudeUsageParser.cliUsageSnapshot(from: text, now: Date(), planName: planName) {
                 return .success(snapshot)
             }
@@ -157,7 +153,7 @@ private enum ClaudeCLIUsageClient {
         _ executable: URL,
         _ arguments: [String],
         timeout: TimeInterval
-    ) -> Swift.Result<Output, ClaudeUsageController.Failure> {
+    ) -> Swift.Result<Data, ClaudeUsageController.Failure> {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -168,28 +164,49 @@ private enum ClaudeCLIUsageClient {
         process.standardError = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        let deadline = DispatchTime.now() + timeout
         do { try process.run() } catch { return .failure(.launchFailed) }
 
-        let collector = OutputCollector(limit: 256 * 1_024)
-        let finished = DispatchSemaphore(value: 0)
-        let handle = pipe.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                collector.append(chunk)
+        defer {
+            if process.isRunning {
+                process.terminate()
+                if exited.wait(timeout: .now() + 2) == .timedOut, process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
             }
-            finished.signal()
         }
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            if finished.wait(timeout: .now() + 2) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
+
+        // EOF and process exit are separate. A child can close stdout before
+        // exiting, or leave a descendant holding the pipe open.
+        let limit = 256 * 1_024
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1_024)
+        var descriptor = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { return .failure(.timedOut) }
+            let remaining = deadline.uptimeNanoseconds - now.uptimeNanoseconds
+            let milliseconds = Int32(clamping: (remaining + 999_999) / 1_000_000)
+            let ready = poll(&descriptor, 1, milliseconds)
+            if ready == 0 { return .failure(.timedOut) }
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return .failure(.launchFailed)
             }
-            return .failure(.timedOut)
+            let count = buffer.withUnsafeMutableBytes { bytes in
+                read(descriptor.fd, bytes.baseAddress, bytes.count)
+            }
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return .failure(.launchFailed)
+            }
+            output.append(contentsOf: buffer.prefix(min(count, limit - output.count)))
         }
-        process.waitUntilExit()
-        return .success(Output(status: process.terminationStatus, data: collector.data))
+        guard exited.wait(timeout: deadline) == .success else { return .failure(.timedOut) }
+        return .success(output)
     }
 
     /// Only what the CLI needs to find the user's own login. Tokens or API keys
@@ -212,25 +229,5 @@ private enum ClaudeCLIUsageClient {
             .appendingPathComponent("CodexQuota/ClaudeUsage", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
-    }
-}
-
-private final class OutputCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var buffer = Data()
-    private let limit: Int
-
-    init(limit: Int) { self.limit = limit }
-
-    func append(_ chunk: Data) {
-        lock.lock()
-        defer { lock.unlock() }
-        buffer.append(chunk.prefix(max(0, limit - buffer.count)))
-    }
-
-    var data: Data {
-        lock.lock()
-        defer { lock.unlock() }
-        return buffer
     }
 }

@@ -275,8 +275,15 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
                 values.isRegularFile == true,
                 let modificationDate = values.contentModificationDate,
                 let line = Self.firstLine(in: url),
-                let snapshot = Self.snapshot(fromSessionMetaLine: line, fileURL: url, modificationDate: modificationDate, now: now, timeZone: timeZone),
-                snapshot.id == id
+                let snapshot = Self.snapshot(
+                    fromSessionMetaLine: line,
+                    fileURL: url,
+                    modificationDate: modificationDate,
+                    now: now,
+                    timeZone: timeZone,
+                    matchingID: id,
+                    activity: Self.activitySummary(in: url, modificationDate: modificationDate)
+                )
             else { continue }
             return snapshot
         }
@@ -372,10 +379,12 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
         modificationDate: Date,
         now: Date,
         timeZone: TimeZone,
+        matchingID: String? = nil,
         activity: @autoclosure () -> ActivitySummary
     ) -> CodexDesktopThreadSnapshot? {
         guard let payload = supportedSessionMeta(from: line),
-              let id = normalized(payload.id) else { return nil }
+              let id = normalized(payload.id),
+              matchingID == nil || matchingID == id else { return nil }
 
         let activity = activity()
         let source: CodexDesktopThreadSource = payload.threadSource == "subagent"
