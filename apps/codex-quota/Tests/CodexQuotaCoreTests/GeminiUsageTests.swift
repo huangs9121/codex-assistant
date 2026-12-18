@@ -15,6 +15,7 @@ enum GeminiUsageTests {
         ("Gemini group labels do not mask third-party bucket IDs", mixedGroup),
         ("Gemini ignores unsupported explicit periods even near reset", unsupportedPeriods),
         ("Gemini changing the limiting model does not count as a reset", switchingModels),
+        ("Gemini remembers each pool and notifies once for a shared reset", sharedReset),
         ("Gemini retains the same reset baseline across CLI and statusLine", switchingSources),
         ("Status bar provider multi-select preserves custom order, rotates, and keeps at least one", statusBarMultiSelectPreferences),
         ("Dual-row status bar renders compact template image with 2D hit-test segments", mergedStatusBarRendering)
@@ -289,11 +290,35 @@ enum GeminiUsageTests {
             && QuotaResetDetector.evaluate(week, state: restored).cycleStartToNotify == now
     }
 
+    private static func sharedReset() -> Bool {
+        let reset = date("2030-01-01T05:00:00Z")
+        func read(_ flash: Int, _ pro: Int, at seconds: TimeInterval) -> QuotaSnapshot? {
+            let end = reset.addingTimeInterval(seconds < 0 ? 0 : 18_000).timeIntervalSince1970
+            let payload = data(["quota": [
+                "gemini-flash-5h": ["remaining_percent": flash, "resets_at": end],
+                "gemini-pro-5h": ["remaining_percent": pro, "resets_at": end]
+            ]])
+            return GeminiUsageParser.statusLineSnapshot(from: payload, fallbackObservedAt: reset.addingTimeInterval(seconds))
+        }
+        guard let flash = read(30, 40, at: -600), let pro = read(30, 20, at: -100),
+              let renewed = read(100, 100, at: 1), let later = read(100, 88, at: 150) else { return false }
+        let first = QuotaResetDetector.evaluate(flash, state: nil)
+        let second = QuotaResetDetector.evaluate(pro, state: first.state)
+        guard let data = try? JSONEncoder().encode(second.state),
+              let restored = try? JSONDecoder().decode(QuotaResetNotificationState.self, from: data)
+        else { return false }
+        let third = QuotaResetDetector.evaluate(renewed, state: restored)
+        let fourth = QuotaResetDetector.evaluate(later, state: third.state)
+        return first.cycleStartToNotify == nil && second.cycleStartToNotify == nil
+            && third.cycleStartToNotify == reset && fourth.cycleStartToNotify == nil
+    }
+
     private static func switchingSources() -> Bool {
         let now = date("2030-01-01T00:00:00Z")
         let usage = data(["groups": [[
             "name": "Gemini Models",
-            "buckets": [["id": "gemini-pro-5h", "remaining_percent": 37, "reset_in_seconds": 1_000]]
+            "buckets": [["id": "gemini-pro-5h", "model": "gemini-pro", "model_group": "gemini",
+                         "remaining_percent": 37, "reset_in_seconds": 1_000]]
         ]]])
         let push = data(["quota": [
             "gemini-pro-5h": ["remaining_percent": 100, "reset_in_seconds": 18_000]
@@ -302,7 +327,14 @@ enum GeminiUsageTests {
               let after = GeminiUsageParser.statusLineSnapshot(from: push, fallbackObservedAt: now)
         else { return false }
         let initial = QuotaResetDetector.evaluate(before, state: nil)
-        return QuotaResetDetector.evaluate(after, state: initial.state).cycleStartToNotify == now
+        // The previous state stored a single pool per duration, without a history.
+        guard let encoded = try? JSONEncoder().encode(initial.state),
+              var legacy = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        else { return false }
+        legacy.removeValue(forKey: "poolHistoryByDuration")
+        guard let restored = try? JSONDecoder().decode(QuotaResetNotificationState.self, from: data(legacy))
+        else { return false }
+        return QuotaResetDetector.evaluate(after, state: restored).cycleStartToNotify == now
     }
 
     private static func statusBarMultiSelectPreferences() -> Bool {

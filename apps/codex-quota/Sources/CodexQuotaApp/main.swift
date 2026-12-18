@@ -573,6 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             let target = QuotaProvider.allCases[index]
             editingGeminiOnIsland = preferences.panelDisplayMode == .island && target == .gemini
             if editingGeminiOnIsland {
+                refreshGeminiQuota()
                 quickToolsPanelController.refreshSettings()
             } else {
                 panelModel.selectQuotaProvider(target)
@@ -612,7 +613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         actions.quit = { NSApp.terminate(nil) }
         actions.checkUpdates = { [weak self] in self?.checkForUpdatesManually() }
         actions.showOnboarding = { [weak self] in self?.onboardingController.show() }
-        actions.onClose = { [weak self] in self?.onboardingController.resumeAfterSettings() }
+        actions.onClose = { [weak self] in
+            self?.editingGeminiOnIsland = false
+            self?.onboardingController.resumeAfterSettings()
+        }
         quickToolsPanelController.configureSettings(stateProvider: { [weak self] in
             guard let self else { return .init() }
             var state = QuickToolsPanelController.SettingsState()
@@ -1509,6 +1513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func refreshGeminiQuota(manual: Bool = false) {
         guard !isRefreshingGemini else { return }
         let geminiShown = panelModel.selectedQuotaProvider == .gemini
+            || (editingGeminiOnIsland && quickToolsPanelController.isQuotaPageVisible)
             || (preferences.panelDisplayMode == .menuBar && preferences.statusBarProviders.contains(.gemini))
         if !manual, !geminiShown { return }
         // Keep background CLI checks sparse (every 3 minutes while Gemini is shown);
@@ -1547,8 +1552,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                     )
                 case .statusLine:
                     if stale {
-                        let status = "来自 Antigravity CLI 状态记录（较旧）"
-                        let detail = "最近一次收到 Antigravity CLI 状态推送已超过 30 分钟。" + reason
+                        let status = "Antigravity CLI 状态记录已失效"
+                        let detail = "这份记录无法反映当前额度，请刷新或重新运行 agy。" + reason
                         panelModel.updateGemini(snapshot: snapshot, status: status, detail: detail, stale: true, needsBridgeSetup: false)
                     } else {
                         handleGeminiResetNotification(snapshot)

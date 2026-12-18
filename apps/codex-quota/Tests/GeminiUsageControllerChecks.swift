@@ -54,6 +54,9 @@ private enum GeminiUsageControllerChecks {
         check("Timeout retains newer live cache", await poll(controller) == .snapshot(live, source: .lastLive, stale: false, liveFailure: .timedOut))
         check("Old push cannot undo live data", await fastPoll(controller) == nil)
 
+        try push(age: 180)
+        check("A push tied with CLI must not displace it", await fastPoll(controller) == nil)
+
         try push(age: 5)
         check("Fast poll accepts a new push", await fastPoll(controller) == 15)
         check("Fast poll skips a repeat", await fastPoll(controller) == nil)
@@ -65,6 +68,32 @@ private enum GeminiUsageControllerChecks {
         check("Fast poll picks up file replacement", await fastPoll(controller) == 8)
         try push(age: 80, remaining: 39)
         check("Delayed push cannot undo a fresher push", await fastPoll(controller) == nil)
+
+        // The bridge timestamps to whole seconds. Use explicit file times to simulate
+        // two pushes in the same second and a delayed read arriving out of order.
+        func sameSecond(_ remaining: Int, _ millis: Int) throws {
+            try push(age: 1, remaining: remaining)
+            let stamp = Date(timeIntervalSince1970: Double(now - 1) + Double(millis) / 1000)
+            try filesystem.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        }
+        try sameSecond(30, 100)
+        check("Initial push for this second", await fastPoll(controller) == 30)
+        try sameSecond(24, 200)
+        check("Later push in the same second replaces quota", await fastPoll(controller) == 24)
+        try sameSecond(24, 400)
+        check("Rewriting unchanged quota does not notify", await fastPoll(controller) == nil)
+        try sameSecond(28, 300)
+        check("Earlier file cannot replay after a repeated push", await fastPoll(controller) == nil)
+        guard case let .snapshot(retained, .statusLine, false, .timedOut) = await poll(controller) else {
+            fatalError("Full poll should retain the latest same-second push")
+        }
+        check("Full poll rejects same-second replay", retained.remainingPercent == 24)
+        try sameSecond(19, 500)
+        guard case let .snapshot(replaced, .statusLine, false, .timedOut) = await poll(controller) else {
+            fatalError("Full poll should accept a newer same-second push")
+        }
+        check("Full poll accepts newer file", replaced.remainingPercent == 19)
+        check("Fast poll skips repeat after full poll", await fastPoll(controller) == nil)
 
         let offline = Controller(snapshotURL: file) { .failure(.timedOut) }
         try push(age: 3600)

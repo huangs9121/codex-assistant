@@ -165,6 +165,9 @@ enum AntigravitySessionTests {
           711 ttys010  agy --print=summary
           712 ttys011  /usr/bin/env agy usage
           713 ttys012  agy login
+          714 ttys013  /usr/local/bin/agy --project auth
+          715 ttys014  agy -i please update the code
+          716 ttys015  agy --mode=auto usage --json
         """
         let found = AntigravitySessionParser.terminalProcesses(processList: ps)
         let session = AntigravitySessionParser.terminalSession(
@@ -172,7 +175,8 @@ enum AntigravitySessionTests {
             cwd: "/Volumes/Example/Projects/测试工程",
             now: now
         )
-        return found == [CodexCLIProcess(pid: 701, tty: "ttys001"), CodexCLIProcess(pid: 702, tty: "ttys002")]
+        return found == [CodexCLIProcess(pid: 701, tty: "ttys001"), CodexCLIProcess(pid: 702, tty: "ttys002"),
+                         CodexCLIProcess(pid: 714, tty: "ttys013"), CodexCLIProcess(pid: 715, tty: "ttys014")]
             && session.title == "agy · 测试工程"
             && session.status == .running
             && session.origin == .terminal(CodexCLIProcess(pid: 701, tty: "ttys001"))

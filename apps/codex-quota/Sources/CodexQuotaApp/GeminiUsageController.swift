@@ -46,7 +46,8 @@ final class GeminiUsageController {
     private let snapshotURL: URL
     private let query: LiveQuery?
     private var lastLive: QuotaSnapshot?
-    private var cachedSignature: (path: String, modifiedAt: Date, size: Int)?
+    private typealias FileSignature = (path: String, modifiedAt: Date, size: Int)
+    private var cachedSignature: FileSignature?
     private var cachedStatusLineSnapshot: QuotaSnapshot?
 
     convenience init() {
@@ -126,6 +127,21 @@ final class GeminiUsageController {
         return enabled && command != bridgeScriptURL.path ? .configured : .notConfigured
     }
 
+    private func recordPush(_ snapshot: QuotaSnapshot, signature: FileSignature, at now: Date) -> QuotaSnapshot {
+        if let cached = cachedStatusLineSnapshot, Self.isFresh(cached, at: now) {
+            // Bridge timestamps have second precision. Break ties by file time,
+            // including rewrites with identical contents, to reject delayed reads.
+            guard Self.isFresh(snapshot, at: now),
+                  snapshot.observedAt > cached.observedAt ||
+                    (snapshot.observedAt == cached.observedAt &&
+                     signature.modifiedAt > (cachedSignature?.modifiedAt ?? .distantPast))
+            else { return cached }
+        }
+        cachedSignature = signature
+        cachedStatusLineSnapshot = snapshot
+        return snapshot
+    }
+
     /// Fast, zero-process check for a fresher `statusLine` push file between live CLI polls.
     func checkStatusLineUpdate(now: Date = Date(), completion: @escaping @MainActor (QuotaSnapshot?) -> Void) {
         let fileURL = snapshotURL
@@ -143,18 +159,16 @@ final class GeminiUsageController {
             guard let self else { return }
             // A full poll or another push may have completed while reading the file.
             // The fast path reports only fresh updates, never a replay of stale data.
-            let lastPush = cachedStatusLineSnapshot.flatMap { Self.isFresh($0, at: now) ? $0 : nil }
             guard case let .loaded(snapshot, signature) = loaded,
                   Self.isFresh(snapshot, at: now),
-                  snapshot.observedAt > (lastLive?.observedAt ?? .distantPast),
-                  snapshot.observedAt > (lastPush?.observedAt ?? .distantPast)
+                  snapshot.observedAt > (lastLive?.observedAt ?? .distantPast)
             else {
                 completion(nil)
                 return
             }
-            cachedSignature = signature
-            cachedStatusLineSnapshot = snapshot
-            completion(snapshot)
+            let previous = cachedStatusLineSnapshot
+            let latest = recordPush(snapshot, signature: signature, at: now)
+            completion(latest == previous ? nil : latest)
         }
     }
 
@@ -176,9 +190,8 @@ final class GeminiUsageController {
                 guard let self else { return }
                 switch loaded {
                 case let .loaded(snapshot, signature):
-                    cachedSignature = signature
-                    cachedStatusLineSnapshot = snapshot
-                    completion(.snapshot(snapshot, source: .statusLine, stale: !Self.isFresh(snapshot, at: now), liveFailure: nil))
+                    let latest = recordPush(snapshot, signature: signature, at: now)
+                    completion(.snapshot(latest, source: .statusLine, stale: !Self.isFresh(latest, at: now), liveFailure: nil))
                 case .missing:
                     cachedSignature = nil
                     cachedStatusLineSnapshot = nil
@@ -209,14 +222,7 @@ final class GeminiUsageController {
             let checkNow = Date()
             var pushedSnapshot: QuotaSnapshot?
             if case let .loaded(snapshot, signature) = outcome.1 {
-                if let cached = cachedStatusLineSnapshot, Self.isFresh(cached, at: checkNow),
-                   cached.observedAt > snapshot.observedAt || !Self.isFresh(snapshot, at: checkNow) {
-                    pushedSnapshot = cached
-                } else {
-                    cachedSignature = signature
-                    cachedStatusLineSnapshot = snapshot
-                    pushedSnapshot = snapshot
-                }
+                pushedSnapshot = recordPush(snapshot, signature: signature, at: checkNow)
             } else {
                 cachedSignature = nil
                 cachedStatusLineSnapshot = nil
@@ -463,7 +469,7 @@ final class GeminiUsageController {
     }
 
     private enum LoadOutcome: Sendable {
-        case loaded(QuotaSnapshot, (path: String, modifiedAt: Date, size: Int))
+        case loaded(QuotaSnapshot, FileSignature)
         case missing
         case unconfigured
         case unreadable
@@ -471,7 +477,7 @@ final class GeminiUsageController {
 
     nonisolated private static func loadSnapshot(
         at url: URL,
-        previousSignature: (path: String, modifiedAt: Date, size: Int)?,
+        previousSignature: FileSignature?,
         previousSnapshot: QuotaSnapshot?
     ) -> LoadOutcome {
         // The bridge replaces the file atomically. Re-read its size and timestamp.

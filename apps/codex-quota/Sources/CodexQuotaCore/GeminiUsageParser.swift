@@ -195,7 +195,7 @@ public enum GeminiUsageParser {
 
         for (key, value) in quotaObject {
             guard let bucket = value as? [String: Any] else { continue }
-            if let candidate = parseBucket(key: key, object: bucket, observedAt: observedAt) {
+            if let candidate = parseBucket(key: key, object: bucket, observedAt: observedAt, mapKey: key) {
                 result.append(candidate)
             }
         }
@@ -207,6 +207,7 @@ public enum GeminiUsageParser {
         key: String,
         object: [String: Any],
         observedAt: Date,
+        mapKey: String? = nil,
         groupName: String? = nil,
         forceGeminiSpecific: Bool = false
     ) -> CandidateWindow? {
@@ -266,14 +267,16 @@ public enum GeminiUsageParser {
         }
 
         let isGemini = forceGeminiSpecific || loweredKey.contains("gemini") || loweredKey.contains("antigravity")
-        // A CLI bucket's id is the map key in statusLine. Only use the CLI
-        // group name for unnamed buckets, so changing sources keeps the baseline.
-        let groupFallback = object["id"] as? String == nil ? groupName : nil
-        let poolID = [groupFallback, key, object["model_group"] as? String, object["model"] as? String]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        // The CLI id and statusLine map key identify the same pool even if only
+        // one of the two sources supplies model names or other metadata.
+        let stableID = [mapKey, object["id"] as? String, object["bucket"] as? String]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let poolID = stableID ?? [groupName, key, object["model_group"] as? String, object["model"] as? String]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .joined(separator: "|")
         return CandidateWindow(
-            key: poolID,
+            key: poolID.lowercased(),
             usedPercent: usedPercent,
             resetsAt: resetsAt,
             windowDuration: duration,

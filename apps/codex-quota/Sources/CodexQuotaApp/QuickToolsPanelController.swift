@@ -230,6 +230,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         if panel.isVisible { refreshActivePage() }
     }
 
+    var isQuotaPageVisible: Bool {
+        activePage == .quota && panel.isVisible && !panel.isMiniaturized
+    }
+
     func refreshSettings() {
         if panel.isVisible { refreshActivePage() }
     }

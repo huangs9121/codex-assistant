@@ -264,9 +264,9 @@ final class DoubleCommandTapController {
         let shouldApply = isEnabled && isRunning && !isRecording
         let desired = shouldApply ? HIDKeyMapping.desiredMappings(for: activeRules) : []
         defer {
-            // Only a running, authorized tap with a successfully installed HID
-            // rule needs to observe keyboards and wake events.
-            if shouldApply && !activeHIDMappings.isEmpty && !ownedHIDMappings.isEmpty {
+            // Keep observing an owned rule through transient wake failures so
+            // a delayed retry or keyboard reconnect can restore the mapping.
+            if shouldApply && !desired.isEmpty && !ownedHIDMappings.isEmpty {
                 hidBackend.setOnEnvironmentChange { [weak self] in
                     self?.reapplyHIDMappingsAfterEnvironmentChange()
                 }

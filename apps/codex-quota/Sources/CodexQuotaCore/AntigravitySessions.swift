@@ -88,12 +88,26 @@ public enum AntigravitySessionParser {
             guard parts.count == 3, let pid = Int(parts[0]), parts[1] != "??" else { return nil }
             let args = parts[2].split(whereSeparator: { $0.isWhitespace })
             guard let executable = args.first, executable.split(separator: "/").last == "agy" else { return nil }
-            let options = args.dropFirst().map { $0.prefix(while: { $0 != "=" }) }
-            let nonInteractive: Set<Substring> = [
-                "usage", "version", "help", "login", "logout", "auth", "update",
-                "-p", "--print", "--prompt", "-h", "--help", "-v", "--version"
-            ]
-            guard !options.contains(where: nonInteractive.contains) else { return nil }
+            // Only the command position denotes a subcommand. A project name
+            // or an interactive prompt can itself contain "auth" or "update".
+            var options = args.dropFirst().makeIterator()
+            while let arg = options.next() {
+                let flag = arg.prefix(while: { $0 != "=" })
+                switch flag {
+                case "-p", "--print", "--prompt", "-h", "--help", "-v", "--version":
+                    return nil
+                case "--project", "--model", "-m", "--mode", "--cwd", "--profile":
+                    if !arg.contains("=") { _ = options.next() }
+                    continue
+                case "-i", "--prompt-interactive", "--":
+                    break
+                case "usage", "version", "help", "login", "logout", "auth", "update":
+                    return nil
+                default:
+                    if arg.hasPrefix("-") { continue }
+                }
+                break
+            }
             return CodexCLIProcess(pid: pid, tty: String(parts[1]))
         }
     }

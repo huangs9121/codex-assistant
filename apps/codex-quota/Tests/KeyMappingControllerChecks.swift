@@ -234,6 +234,22 @@ struct KeyMappingControllerChecks {
             check("a successful retry can start monitoring", unreadable.monitoring
                   && unreadable.stored == [thirdPartyHID, menuToFnHID])
         }
+        for failure in ["read", "write"] {
+            let waking = FakeHIDKeyMappingBackend()
+            exerciseHID(waking) { subject in
+                let installed = waking.stored == [menuToFnHID] && waking.monitoring
+                waking.stored = []
+                waking.failReads = failure == "read"
+                waking.failWrites = failure == "write"
+                waking.simulateEnvironmentChange()
+                let waiting = waking.monitoring && waking.stored.isEmpty && subject.activeHIDMappings.isEmpty
+                waking.failReads = false
+                waking.failWrites = false
+                waking.simulateEnvironmentChange()
+                check("reconnect restores owned mapping after a transient wake \(failure) failure",
+                      installed && waiting && waking.stored == [menuToFnHID] && subject.activeHIDMappings == [menuToFnHID])
+            }
+        }
         let inherited = FakeHIDKeyMappingBackend(initial: [thirdPartyHID, menuToFnHID])
         exerciseHID(inherited) { subject in
             inherited.simulateEnvironmentChange()

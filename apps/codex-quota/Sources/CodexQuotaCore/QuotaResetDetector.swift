@@ -4,6 +4,7 @@ public struct QuotaResetNotificationState: Codable, Equatable, Sendable {
     public let lastObservedCycleStart: Date?
     public let isArmed: Bool
     fileprivate let cyclesByDuration: [TimeInterval: QuotaResetCycle]?
+    fileprivate let poolHistoryByDuration: [TimeInterval: QuotaPoolHistory]?
 
     public init(lastObservedCycleStart: Date?, isArmed: Bool) {
         self.init(lastObservedCycleStart: lastObservedCycleStart, isArmed: isArmed, cyclesByDuration: nil)
@@ -12,11 +13,13 @@ public struct QuotaResetNotificationState: Codable, Equatable, Sendable {
     fileprivate init(
         lastObservedCycleStart: Date?,
         isArmed: Bool,
-        cyclesByDuration: [TimeInterval: QuotaResetCycle]?
+        cyclesByDuration: [TimeInterval: QuotaResetCycle]?,
+        poolHistoryByDuration: [TimeInterval: QuotaPoolHistory]? = nil
     ) {
         self.lastObservedCycleStart = lastObservedCycleStart
         self.isArmed = isArmed
         self.cyclesByDuration = cyclesByDuration
+        self.poolHistoryByDuration = poolHistoryByDuration
     }
 }
 
@@ -24,6 +27,11 @@ private struct QuotaResetCycle: Codable, Equatable, Sendable {
     let start: Date?
     let isArmed: Bool
     let poolID: String?
+}
+
+private struct QuotaPoolHistory: Codable, Equatable, Sendable {
+    var cycles: [String: QuotaResetCycle] = [:]
+    var lastNotifiedStart: Date?
 }
 
 public struct QuotaResetDetection: Equatable, Sendable {
@@ -63,12 +71,16 @@ public enum QuotaResetDetector {
 
         // Legacy state did not record which window supplied the cycle start.
         var cycles = previousState?.cyclesByDuration ?? [:]
+        var histories = previousState?.poolHistoryByDuration ?? [:]
         var latestReset: Date?
         for window in windows {
             guard let duration = window.duration, duration.isFinite, duration > 0 else { continue }
-            // A different limiting model can have a later reset even in the same
-            // reporting period. Start a new baseline only for the affected window.
-            let old = cycles[duration].flatMap { $0.poolID == window.poolID ? $0 : nil }
+            // Switching limiting models must neither compare unrelated reset
+            // times nor discard the baseline we need when a model returns.
+            var history = histories[duration] ?? QuotaPoolHistory()
+            let previous = cycles[duration]
+            let old = previous?.poolID == window.poolID
+                ? previous : window.poolID.flatMap { history.cycles[$0] }
             let drift = old?.start.flatMap { start in window.cycleStart?.timeIntervalSince(start) }
             if let drift, drift < -sameCycleTimestampTolerance { continue }
 
@@ -76,14 +88,30 @@ public enum QuotaResetDetector {
                let drift, drift > sameCycleTimestampTolerance,
                let cycleStart = window.cycleStart
             {
-                cycles[duration] = QuotaResetCycle(start: cycleStart, isArmed: false, poolID: window.poolID)
-                latestReset = latest(latestReset, cycleStart)
+                // Multiple model pools can enter the same new cycle on different polls.
+                let notified = history.lastNotifiedStart.map {
+                    cycleStart.timeIntervalSince($0) <= sameCycleTimestampTolerance
+                } ?? false
+                cycles[duration] = QuotaResetCycle(
+                    start: cycleStart, isArmed: notified && window.hasUsage, poolID: window.poolID
+                )
+                if !notified {
+                    latestReset = latest(latestReset, cycleStart)
+                    if window.poolID != nil { history.lastNotifiedStart = cycleStart }
+                }
             } else {
                 cycles[duration] = QuotaResetCycle(
                     start: latest(old?.start, window.cycleStart),
                     isArmed: old?.isArmed == true || window.hasUsage,
                     poolID: window.poolID
                 )
+            }
+            if let poolID = window.poolID {
+                if let previous, let previousID = previous.poolID, previousID != poolID {
+                    history.cycles[previousID] = previous
+                }
+                history.cycles.removeValue(forKey: poolID)
+                histories[duration] = history
             }
         }
 
@@ -92,7 +120,8 @@ public enum QuotaResetDetector {
             state: QuotaResetNotificationState(
                 lastObservedCycleStart: primaryCycle?.start,
                 isArmed: primaryCycle?.isArmed ?? primary.hasUsage,
-                cyclesByDuration: cycles
+                cyclesByDuration: cycles,
+                poolHistoryByDuration: histories.isEmpty ? nil : histories
             ),
             cycleStartToNotify: latestReset
         )
