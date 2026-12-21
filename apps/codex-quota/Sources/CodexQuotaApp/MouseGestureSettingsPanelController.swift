@@ -51,8 +51,9 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     private let exclusionsEmptyLabel = NSTextField(labelWithString: "")
     private let removeExclusionButton = HelpButton(title: "", target: nil, action: nil)
     private var exclusionsPanel: NSPanel?
-    private let permissionLabel = NSTextField(labelWithString: "")
+    private let permissionLabel = NSTextField(wrappingLabelWithString: "")
     private let accessibilityButton = HelpButton(title: "", target: nil, action: nil)
+    private var permissionTimer: Timer?
     private lazy var embeddedContentView = makeContentView()
 
     init(
@@ -77,6 +78,16 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         refreshGlobalSettings()
         refreshPermissionStatus()
         adjustRuleColumns()
+        permissionTimer?.invalidate()
+        let timer = Timer(
+            timeInterval: 2,
+            target: self,
+            selector: #selector(refreshPermissionStatusFromTimer),
+            userInfo: nil,
+            repeats: true
+        )
+        RunLoop.main.add(timer, forMode: .common)
+        permissionTimer = timer
     }
 
     func didHide() {
@@ -84,6 +95,8 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         manualPopover.close()
         appPickerPopover.close()
         closeExclusions()
+        permissionTimer?.invalidate()
+        permissionTimer = nil
     }
 
     func hostWindowDidResignKey() {
@@ -136,20 +149,27 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         tableActions.translatesAutoresizingMaskIntoConstraints = false
 
         permissionLabel.font = .systemFont(ofSize: 12)
+        permissionLabel.lineBreakMode = .byWordWrapping
+        permissionLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         permissionLabel.translatesAutoresizingMaskIntoConstraints = false
         accessibilityButton.title = text.openSettings
         accessibilityButton.target = self
         accessibilityButton.action = #selector(openAccessibilitySettings)
         accessibilityButton.bezelStyle = .rounded
+        accessibilityButton.setContentHuggingPriority(.required, for: .horizontal)
+        accessibilityButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         accessibilityButton.translatesAutoresizingMaskIntoConstraints = false
+        let permissionFooter = NSView()
+        permissionFooter.translatesAutoresizingMaskIntoConstraints = false
+        permissionFooter.addSubview(permissionLabel)
+        permissionFooter.addSubview(accessibilityButton)
 
         content.addSubview(enabledButton)
         content.addSubview(exclusionsButton)
         content.addSubview(hint)
         content.addSubview(scrollView)
         content.addSubview(tableActions)
-        content.addSubview(permissionLabel)
-        content.addSubview(accessibilityButton)
+        content.addSubview(permissionFooter)
         NSLayoutConstraint.activate([
             enabledButton.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             enabledButton.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
@@ -165,11 +185,19 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
             scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 200),
             tableActions.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             tableActions.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 10),
-            permissionLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            permissionLabel.centerYAnchor.constraint(equalTo: accessibilityButton.centerYAnchor),
-            accessibilityButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            accessibilityButton.topAnchor.constraint(equalTo: tableActions.bottomAnchor, constant: 14),
-            accessibilityButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18)
+            permissionFooter.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            permissionFooter.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            permissionFooter.topAnchor.constraint(equalTo: tableActions.bottomAnchor, constant: 14),
+            permissionFooter.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
+            permissionLabel.leadingAnchor.constraint(equalTo: permissionFooter.leadingAnchor),
+            permissionLabel.trailingAnchor.constraint(lessThanOrEqualTo: accessibilityButton.leadingAnchor, constant: -12),
+            permissionLabel.topAnchor.constraint(greaterThanOrEqualTo: permissionFooter.topAnchor),
+            permissionLabel.bottomAnchor.constraint(lessThanOrEqualTo: permissionFooter.bottomAnchor),
+            permissionLabel.centerYAnchor.constraint(equalTo: permissionFooter.centerYAnchor),
+            accessibilityButton.trailingAnchor.constraint(equalTo: permissionFooter.trailingAnchor),
+            accessibilityButton.topAnchor.constraint(greaterThanOrEqualTo: permissionFooter.topAnchor),
+            accessibilityButton.bottomAnchor.constraint(lessThanOrEqualTo: permissionFooter.bottomAnchor),
+            accessibilityButton.centerYAnchor.constraint(equalTo: permissionFooter.centerYAnchor)
         ])
         refreshGlobalSettings()
         return content
@@ -591,6 +619,9 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     }
 
     @objc private func openAccessibilitySettings() {
+        if !controller.isAccessibilityTrusted {
+            controller.requestAccessibilityPermission()
+        }
         controller.openAccessibilitySettings()
     }
 
@@ -860,6 +891,13 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         controller.reloadRules()
         _ = controller.startIfPermitted()
         onRulesChanged()
+        refreshPermissionStatus()
+    }
+
+    @objc private func refreshPermissionStatusFromTimer() {
+        if controller.preferences.isEnabled, controller.hasEnabledRules, !controller.isRunning {
+            _ = controller.startIfPermitted()
+        }
         refreshPermissionStatus()
     }
 

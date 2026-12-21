@@ -806,27 +806,29 @@ private struct ProviderQuotaOverviewCard: View {
                 }
             }
             Spacer(minLength: 4)
-            if allResetsUnknown {
-                Text(missingResetText)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            } else if let label = resetLabel(for: primary) {
-                resetInfoBadge(label: label, window: primary)
+            primaryResetBadge(for: primary)
+        }
+    }
+
+    @ViewBuilder
+    private func singleWindowFooter(window: StatusPanelQuotaWindow) -> some View {
+        if allResetsUnknown || resetLabel(for: window) != nil {
+            HStack(spacing: 5) {
+                Spacer(minLength: 0)
+                primaryResetBadge(for: window)
             }
         }
     }
 
-    private func singleWindowFooter(window: StatusPanelQuotaWindow) -> some View {
-        HStack(spacing: 5) {
-            if allResetsUnknown {
-                Text(missingResetText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            } else if let label = resetLabel(for: window) {
-                resetInfoBadge(label: label, window: window)
-            }
-            Spacer(minLength: 0)
+    @ViewBuilder
+    private func primaryResetBadge(for window: StatusPanelQuotaWindow) -> some View {
+        if allResetsUnknown {
+            Text(missingResetText)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        } else if let label = resetLabel(for: window) {
+            resetInfoBadge(label: label, window: window)
         }
     }
 

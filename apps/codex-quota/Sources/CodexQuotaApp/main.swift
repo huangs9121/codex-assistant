@@ -216,8 +216,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             }
             quickToolsPanelController.show(page: page)
         },
-        requestAccessibility: { [weak self] in self?.mouseScrollReversalController.requestAccessibilityPermission() },
-        requestInputMonitoring: { [weak self] in self?.doubleCommandTapController.requestInputMonitoringPermission() }
+        requestAccessibility: { [weak self] in
+            self?.mouseScrollReversalController.requestAccessibilityPermission()
+            self?.mouseScrollReversalController.openAccessibilitySettings()
+        },
+        requestInputMonitoring: { [weak self] in
+            guard let self else { return }
+            doubleCommandTapController.requestInputMonitoringPermission()
+            if mouseScrollReversalController.isAccessibilityTrusted {
+                doubleCommandTapController.openInputMonitoringSettings()
+            }
+        }
     )
     private let claudeUsageController = ClaudeUsageController()
     private var lastClaudeCheck: Date?

@@ -442,7 +442,7 @@ enum GeminiUsageTests {
         let dualHeight = dual.image.size.height
         guard dual.image.isTemplate,
               dualHeight == 20,
-              dualWidth > 44 && dualWidth < 72,
+              dualWidth > 36 && dualWidth < 60,
               dual.segments.count == 2,
               dual.segments.map(\.provider) == [.codex, .gemini],
               dual.provider(at: CGPoint(x: dualWidth / 2, y: 4)) == .codex,
@@ -466,7 +466,7 @@ enum GeminiUsageTests {
         let height = triple.image.size.height
         guard triple.image.isTemplate,
               height == 20,
-              width > 65 && width < 115,
+              width > 52 && width < 96,
               triple.segments.count == 3,
               triple.segments.map(\.provider) == [.codex, .gemini, .claude],
               triple.provider(at: CGPoint(x: 8, y: 4)) == .codex,

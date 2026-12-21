@@ -1,4 +1,5 @@
 import AppKit
+import CodexQuotaCore
 import SwiftUI
 
 /// A first-use guide over the existing settings. It never owns or migrates feature rules.
@@ -261,6 +262,7 @@ private struct OnboardingView: View {
     @ObservedObject var controller: OnboardingWindowController
 
     private var state: OnboardingWindowController.Snapshot { controller.currentSnapshot }
+    private var privacyGuidance: SystemPrivacyGuidance { SystemPrivacyGuidance(language: .simplifiedChinese) }
     private var selectedFeatures: [OnboardingWindowController.Feature] {
         OnboardingWindowController.Feature.allCases.filter { state.state(for: $0).enabled }
     }
@@ -357,9 +359,10 @@ private struct OnboardingView: View {
             .font(.system(size: 11))
             .foregroundStyle(GuideStyle.muted)
             .padding(.top, 23)
-            Text("鼠标与手势需要辅助功能；按键映射还需要输入监控。可以稍后再设。")
+            Text(privacyGuidance.onboardingPermissionFootnote)
                 .font(.system(size: 10))
                 .foregroundStyle(GuideStyle.quiet)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 9)
         }
@@ -403,7 +406,7 @@ private struct OnboardingView: View {
 
     private var permissionSummary: String {
         if selectedFeatures.isEmpty { return "选择功能后，再按需允许系统权限" }
-        if !state.accessibilityTrusted { return "所选功能需要辅助功能权限才能生效" }
+        if !state.accessibilityTrusted { return privacyGuidance.onboardingAccessibilityRequiredSummary }
         if selectedFeatures.contains(.keyMapping), !state.inputMonitoringTrusted {
             return "按键映射还需要输入监控权限"
         }

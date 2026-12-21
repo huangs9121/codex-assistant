@@ -207,7 +207,7 @@ public struct BatteryStatusRenderer {
         ]
         let label = NSAttributedString(string: provider.title, attributes: attributes)
         let percentage = NSAttributedString(
-            string: percent.map { "\($0)%" } ?? "--%",
+            string: percent.map(String.init) ?? "--",
             attributes: attributes
         )
         let suffix = compactReset.map {
@@ -365,9 +365,9 @@ public struct BatteryStatusRenderer {
     }
 
     private func digitsImage(percent: Int?) -> NSImage {
-        let canvasWidth: CGFloat = 38
+        let canvasWidth: CGFloat = 28
         return image(size: NSSize(width: canvasWidth, height: 18)) { _ in
-            let value = percent.map { "\($0)%" } ?? "--%"
+            let value = percent.map(String.init) ?? "--"
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
                 .foregroundColor: NSColor.black.withAlphaComponent(0.9)
@@ -499,7 +499,7 @@ public struct BatteryStatusRenderer {
                 ? NSAttributedString(string: Self.compactTag(for: item.provider), attributes: rowLabelAttributes)
                 : nil
             let logo = usesTextIdentity ? nil : Self.logoImage(for: item.provider, size: rowLogoSize)
-            let raw = clamped.map { "\($0)%" } ?? "--%"
+            let raw = clamped.map(String.init) ?? "--"
             let valueText = NSAttributedString(string: raw, attributes: rowValueAttributes)
             return PreparedRow(
                 provider: item.provider,
@@ -514,7 +514,7 @@ public struct BatteryStatusRenderer {
         }
 
         let stackedIdentityWidth = stackedRows.map(\.identityWidth).max() ?? rowLogoSize
-        let stackedValueWidth = stackedRows.map(\.valueWidth).max() ?? 18
+        let stackedValueWidth = stackedRows.map(\.valueWidth).max() ?? 14
         // Show compact weekly mini-bars beside the two stacked rows when in 2-provider mode
         // and at least one provider reports a secondary window.
         let showsStackedMiniBars = effectiveItems.count == 2
@@ -546,14 +546,14 @@ public struct BatteryStatusRenderer {
                 ? NSAttributedString(string: Self.compactTag(for: item.provider), attributes: singleLabelAttributes)
                 : nil
             let logo = usesTextIdentity ? nil : Self.logoImage(for: item.provider, size: singleLogoSize)
-            let raw = clamped.map { "\($0)%" } ?? "--%"
+            let raw = clamped.map(String.init) ?? "--"
             let usesDual = secondary != nil
             let font = usesDual ? singleDualFont : singleFont
             let attrs = usesDual ? singleDualValueAttributes : singleValueAttributes
             let valueText = NSAttributedString(string: raw, attributes: attrs)
             let identityWidth = tag.map { ceil($0.size().width) } ?? singleLogoSize
             let valueWidth = ceil(valueText.size().width)
-            let textBlockWidth = usesDual ? max(valueWidth, 20) : valueWidth
+            let textBlockWidth = usesDual ? max(valueWidth, 16) : valueWidth
             return PreparedSingle(
                 provider: item.provider,
                 percent: clamped,

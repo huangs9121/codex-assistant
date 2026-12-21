@@ -252,6 +252,7 @@ enum QuotaParserTests {
             + ShadowrocketStoreTests.all
             + AntigravitySessionTests.all
             + CodexResetCalendarTests.all
+            + SystemPrivacyPermissionTests.all
 
         var failureCount = 0
         for test in tests {
@@ -2660,7 +2661,7 @@ enum QuotaParserTests {
             .native: NSSize(width: 36, height: 16),
             .embedded: NSSize(width: 34, height: 18),
             .segmented: NSSize(width: 40, height: 16),
-            .digits: NSSize(width: 38, height: 18)
+            .digits: NSSize(width: 28, height: 18)
         ]
 
         for style in BatteryStyle.allCases {
@@ -2843,8 +2844,8 @@ enum QuotaParserTests {
             compactReset: nil
         )
         guard
-            presentation.batteryImage.size == NSSize(width: 38, height: 18),
-            presentation.image.size == NSSize(width: 40, height: 18),
+            presentation.batteryImage.size == NSSize(width: 28, height: 18),
+            presentation.image.size == NSSize(width: 30, height: 18),
             let bitmap = AlphaBitmap(image: presentation.batteryImage, scale: 2),
             let bounds = bitmap.nonTransparentBounds(threshold: 0.03)
         else {

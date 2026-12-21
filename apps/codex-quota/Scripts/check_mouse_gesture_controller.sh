@@ -14,6 +14,7 @@ CHECK_BINARY="$(mktemp "${TMPDIR:-/tmp}/mouse-gesture-controller-checks.XXXXXX")
 trap 'rm -f "$CHECK_BINARY"' EXIT
 swiftc "${COMPILER_FLAGS[@]}" -I "$BIN_DIR/Modules" \
     "$PACKAGE_ROOT/Sources/CodexQuotaApp/SystemActionRunner.swift" \
+    "$PACKAGE_ROOT/Sources/CodexQuotaApp/SystemPrivacyAccess.swift" \
     "$PACKAGE_ROOT/Sources/CodexQuotaApp/MouseGestureController.swift" \
     "$PACKAGE_ROOT/Tests/MouseGestureControllerChecks.swift" \
     "$BIN_DIR"/CodexQuotaCore.build/*.swift.o -o "$CHECK_BINARY"

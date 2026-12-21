@@ -3,6 +3,15 @@ import Foundation
 
 struct AppText {
     let language: AppLanguage
+    let privacyGuidance: SystemPrivacyGuidance
+
+    init(
+        language: AppLanguage,
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) {
+        self.language = language
+        self.privacyGuidance = SystemPrivacyGuidance(language: language, osVersion: osVersion)
+    }
 
     private func choose(_ chinese: String, _ english: String) -> String {
         language == .simplifiedChinese ? chinese : english
@@ -26,7 +35,10 @@ struct AppText {
     var launchAtLoginApproval: String { choose("开机自动启动（需系统确认）", "Launch at Login (Approval Required)") }
     var launchAtLoginUnavailable: String { choose("开机自动启动（不可用）", "Launch at Login (Unavailable)") }
     var mouseScrollReversal: String { choose("鼠标滚轮方向反转", "Reverse Mouse Scroll Direction") }
-    var mouseScrollReversalHint: String { choose("反转外接鼠标滚轮方向；启用时需要辅助功能权限。", "Reverse external mouse-wheel direction. Accessibility permission is required when enabled.") }
+    var mouseScrollReversalHint: String { privacyGuidance.mouseScrollReversalHint }
+    var accessibilityPaneName: String { privacyGuidance.accessibilityPaneName }
+    var scrollPermissionUnauthorizedStatus: String { privacyGuidance.scrollPermissionUnauthorizedStatus }
+    var scrollPermissionStoppedStatus: String { privacyGuidance.scrollPermissionStoppedStatus }
     var enableModifierTapOpenCodex: String { choose("启用修饰键呼出", "Enable Modifier Gesture") }
     var globalShortcutSettings: String { choose("全局快捷键设置", "Global Shortcut Settings") }
     var enableKeyMappings: String { choose("启用全局按键映射", "Enable Global Key Mappings") }
@@ -43,8 +55,8 @@ struct AppText {
     var modifierDoubleTap: String { choose("修饰键双击", "Double Modifier Tap") }
     var keyMappingConflict: String { choose("原始快捷键已被使用", "Original Shortcut Already Used") }
     var keyMappingConflictHint: String { choose("请更换原始快捷键，或先停用已有映射。同一修饰键的单击与双击也不能同时启用。", "Choose another original shortcut or disable the existing mapping. Single and double taps of the same modifier also conflict.") }
-    var inputMonitoringSettings: String { choose("输入监听设置…", "Input Monitoring Settings…") }
-    var accessibilitySettings: String { choose("辅助功能设置…", "Accessibility Settings…") }
+    var inputMonitoringSettings: String { privacyGuidance.inputMonitoringSettingsMenuItem }
+    var accessibilitySettings: String { privacyGuidance.accessibilitySettingsMenuItem }
     var rightClickShortcutOperations: String { choose("右键快捷操作", "Right-Click Shortcuts") }
     var quickTools: String { choose("便捷工具", "Quick Tools") }
     var quickToolsMenu: String { choose("便捷工具…", "Quick Tools…") }
@@ -66,8 +78,8 @@ struct AppText {
     var removeExcludedApplication: String { choose("移除所选应用", "Remove Selected App") }
     var invalidExcludedApplication: String { choose("所选应用缺少应用标识，未加入排除清单。", "The selected app has no bundle identifier and could not be excluded.") }
     var done: String { choose("完成", "Done") }
-    var rightClickShortcutPermissionGranted: String { choose("辅助功能权限：已授权", "Accessibility: Authorized") }
-    var rightClickShortcutPermissionRequired: String { choose("辅助功能权限：未授权，右键快捷操作不可用。", "Accessibility permission is required; right-click shortcuts are unavailable.") }
+    var rightClickShortcutPermissionGranted: String { privacyGuidance.rightClickPermissionGranted }
+    var rightClickShortcutPermissionRequired: String { privacyGuidance.rightClickPermissionRequired }
     var appPickerButton: String { choose("选择应用", "Pick App") }
     var appPickerTooltip: String { choose("选取当前运行的应用，插入其 Bundle ID 到过滤条件", "Pick a running app to insert its bundle ID into the filter") }
     var appPickerSearchPlaceholder: String { choose("搜索应用", "Search Apps") }
@@ -239,16 +251,20 @@ struct AppText {
     }
 
     func inputMonitoringPermissionStatus(isAuthorized: Bool) -> String {
-        choose(
-            "输入监听：\(isAuthorized ? "已授权" : "未授权")",
-            "Input Monitoring: \(isAuthorized ? "Authorized" : "Not Authorized")"
-        )
+        privacyGuidance.inputMonitoringStatus(isAuthorized: isAuthorized)
     }
 
     func accessibilityPermissionStatus(isAuthorized: Bool) -> String {
-        choose(
-            "辅助功能：\(isAuthorized ? "已授权" : "未授权")",
-            "Accessibility: \(isAuthorized ? "Authorized" : "Not Authorized")"
+        privacyGuidance.accessibilityStatus(isAuthorized: isAuthorized)
+    }
+
+    func keyMappingPermissionSummary(
+        inputMonitoringAuthorized: Bool,
+        accessibilityAuthorized: Bool
+    ) -> String {
+        privacyGuidance.keyMappingPermissionSummary(
+            inputMonitoringAuthorized: inputMonitoringAuthorized,
+            accessibilityAuthorized: accessibilityAuthorized
         )
     }
 

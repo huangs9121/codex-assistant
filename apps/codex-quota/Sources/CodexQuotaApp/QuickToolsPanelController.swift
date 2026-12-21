@@ -503,10 +503,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         let status: String
         let buttonTitle: String
         if !mouseScrollReversalController.isAccessibilityTrusted {
-            status = "尚未授权辅助功能，滚轮监听无法运行。"
+            status = text.scrollPermissionUnauthorizedStatus
             buttonTitle = "打开设置"
         } else if mouseScrollReversalController.isEnabled && !mouseScrollReversalController.isRunning {
-            status = "已授权，但滚轮监听未启动。"
+            status = text.scrollPermissionStoppedStatus
             buttonTitle = "重新检查"
         } else {
             status = mouseScrollReversalController.isRunning
@@ -514,7 +514,7 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
                 : "已授权，滚轮反转未启用。"
             buttonTitle = "检查权限"
         }
-        permissionCard.addArrangedSubview(makeRow("辅助功能", detail: status, symbol: "checkmark.shield",
+        permissionCard.addArrangedSubview(makeRow(text.accessibilityPaneName, detail: status, symbol: "checkmark.shield",
             accessory: makeActionButton(buttonTitle, action: #selector(checkScrollPermission))))
         stack.addArrangedSubview(permissionCard)
         addGroupHeading("试滚区域", to: stack)
@@ -556,8 +556,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         if !mouseScrollReversalController.isAccessibilityTrusted {
             mouseScrollReversalController.requestAccessibilityPermission()
             mouseScrollReversalController.openAccessibilitySettings()
-        } else if mouseScrollReversalController.isEnabled {
-            _ = mouseScrollReversalController.startIfPermitted()
+        } else if mouseScrollReversalController.isEnabled,
+                  !mouseScrollReversalController.startIfPermitted() {
+            mouseScrollReversalController.requestAccessibilityPermission()
+            mouseScrollReversalController.openAccessibilitySettings()
         }
         replaceScrollPage()
     }

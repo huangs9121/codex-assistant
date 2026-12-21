@@ -14,6 +14,7 @@ CHECK_BINARY="$(mktemp "${TMPDIR:-/tmp}/key-mapping-controller-checks.XXXXXX")"
 trap 'rm -f "$CHECK_BINARY"' EXIT
 swiftc "${COMPILER_FLAGS[@]}" -I "$BIN_DIR/Modules" \
     "$PACKAGE_ROOT/Sources/CodexQuotaApp/SystemActionRunner.swift" \
+    "$PACKAGE_ROOT/Sources/CodexQuotaApp/SystemPrivacyAccess.swift" \
     "$PACKAGE_ROOT/Sources/CodexQuotaApp/AppText.swift" \
     "$PACKAGE_ROOT/Sources/CodexQuotaApp/ModifierTapGesture.swift" \
     "$PACKAGE_ROOT/Sources/CodexQuotaApp/DoubleCommandTapShortcut.swift" \

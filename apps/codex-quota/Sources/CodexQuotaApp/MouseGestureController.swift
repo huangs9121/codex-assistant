@@ -44,7 +44,7 @@ final class MouseGestureController: NSObject {
     }
 
     var isAccessibilityTrusted: Bool {
-        AXIsProcessTrusted()
+        SystemPrivacyAccess.isAccessibilityTrusted
     }
 
     var hasEnabledRules: Bool {
@@ -106,15 +106,11 @@ final class MouseGestureController: NSObject {
     }
 
     func requestAccessibilityPermission() {
-        let options = ["AXTrustedCheckOptionPrompt": true]
-        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        _ = SystemPrivacyAccess.requestAccessibilityPermission()
     }
 
     func openAccessibilitySettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
-            return
-        }
-        NSWorkspace.shared.open(url)
+        _ = SystemPrivacyAccess.openSettings(for: .accessibility)
     }
 
     static func loadRules(from defaults: UserDefaults) -> [MouseGestureRule] {

@@ -15,7 +15,7 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
     private let table = NSTableView()
     private let rulesScrollView = NSScrollView()
     private let enabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let permissionLabel = NSTextField(labelWithString: "")
+    private let permissionLabel = NSTextField(wrappingLabelWithString: "")
     private var permissionTimer: Timer?
     private var recording: (row: Int, source: Bool)?
     private var monitor: Any?
@@ -85,9 +85,19 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         add.toolTip = text.addKeyMapping; remove.toolTip = text.removeKeyMapping
         let actions = NSStackView(views: [add, remove]); actions.spacing = 6
         permissionLabel.font = .systemFont(ofSize: 12)
+        permissionLabel.lineBreakMode = .byWordWrapping
+        permissionLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         let settings = HelpButton(title: text.openSettings, target: self, action: #selector(openPermissions(_:)))
         settings.bezelStyle = .rounded
-        for child in [enabledButton, hint, scroll, actions, permissionLabel, settings] {
+        settings.setContentHuggingPriority(.required, for: .horizontal)
+        settings.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let permissionFooter = NSView()
+        permissionFooter.translatesAutoresizingMaskIntoConstraints = false
+        for item in [permissionLabel, settings] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            permissionFooter.addSubview(item)
+        }
+        for child in [enabledButton, hint, scroll, actions, permissionFooter] {
             child.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(child)
         }
         NSLayoutConstraint.activate([
@@ -102,12 +112,19 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 200),
             actions.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             actions.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 10),
-            settings.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-            settings.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: 14),
-            settings.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
-            permissionLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-            permissionLabel.centerYAnchor.constraint(equalTo: settings.centerYAnchor),
-            permissionLabel.trailingAnchor.constraint(lessThanOrEqualTo: settings.leadingAnchor, constant: -12)
+            permissionFooter.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            permissionFooter.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            permissionFooter.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: 14),
+            permissionFooter.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -18),
+            permissionLabel.leadingAnchor.constraint(equalTo: permissionFooter.leadingAnchor),
+            permissionLabel.trailingAnchor.constraint(lessThanOrEqualTo: settings.leadingAnchor, constant: -12),
+            permissionLabel.topAnchor.constraint(greaterThanOrEqualTo: permissionFooter.topAnchor),
+            permissionLabel.bottomAnchor.constraint(lessThanOrEqualTo: permissionFooter.bottomAnchor),
+            permissionLabel.centerYAnchor.constraint(equalTo: permissionFooter.centerYAnchor),
+            settings.trailingAnchor.constraint(equalTo: permissionFooter.trailingAnchor),
+            settings.topAnchor.constraint(greaterThanOrEqualTo: permissionFooter.topAnchor),
+            settings.bottomAnchor.constraint(lessThanOrEqualTo: permissionFooter.bottomAnchor),
+            settings.centerYAnchor.constraint(equalTo: permissionFooter.centerYAnchor)
         ])
         return view
     }
@@ -196,8 +213,10 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
     @objc private func refreshPermissionStatus() {
         onPermissionRefresh()
         enabledButton.state = controller.isEnabled ? .on : .off
-        permissionLabel.stringValue = text.inputMonitoringPermissionStatus(isAuthorized: controller.isInputMonitoringTrusted)
-            + "   ·   " + text.accessibilityPermissionStatus(isAuthorized: controller.isAccessibilityTrusted)
+        permissionLabel.stringValue = text.keyMappingPermissionSummary(
+            inputMonitoringAuthorized: controller.isInputMonitoringTrusted,
+            accessibilityAuthorized: controller.isAccessibilityTrusted
+        )
         permissionLabel.textColor = controller.permissionStatus == .running ? .secondaryLabelColor : .systemOrange
     }
     @objc private func openPermissions(_ sender: NSButton) {
@@ -207,8 +226,14 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
     }
-    @objc private func openInputMonitoring() { controller.openInputMonitoringSettings() }
-    @objc private func openAccessibility() { controller.openAccessibilitySettings() }
+    @objc private func openInputMonitoring() {
+        if !controller.isInputMonitoringTrusted { controller.requestInputMonitoringPermission() }
+        controller.openInputMonitoringSettings()
+    }
+    @objc private func openAccessibility() {
+        if !controller.isAccessibilityTrusted { controller.requestAccessibilityPermission() }
+        controller.openAccessibilitySettings()
+    }
 
     // During recording all global mappings are suspended, including the existing modifier gesture.
     @objc private func startRecording(_ button: NSButton) {

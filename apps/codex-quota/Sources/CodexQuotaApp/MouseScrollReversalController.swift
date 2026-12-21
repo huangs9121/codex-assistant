@@ -19,7 +19,7 @@ final class MouseScrollReversalController {
     }
 
     var isAccessibilityTrusted: Bool {
-        AXIsProcessTrusted()
+        SystemPrivacyAccess.isAccessibilityTrusted
     }
 
     var isRunning: Bool {
@@ -56,10 +56,7 @@ final class MouseScrollReversalController {
     }
 
     func requestAccessibilityPermission() {
-        // This is the documented string value of kAXTrustedCheckOptionPrompt.
-        // Using it directly avoids Swift 6's shared-C-global concurrency warning.
-        let options = ["AXTrustedCheckOptionPrompt": true]
-        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        _ = SystemPrivacyAccess.requestAccessibilityPermission()
     }
 
     func stop() {
@@ -75,10 +72,7 @@ final class MouseScrollReversalController {
     }
 
     func openAccessibilitySettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") else {
-            return
-        }
-        NSWorkspace.shared.open(url)
+        _ = SystemPrivacyAccess.openSettings(for: .accessibility)
     }
 
     private static let handleEvent: CGEventTapCallBack = { _, type, event, userInfo in

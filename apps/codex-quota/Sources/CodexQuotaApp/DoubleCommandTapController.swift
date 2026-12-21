@@ -44,7 +44,7 @@ final class DoubleCommandTapController {
         get { defaults.bool(forKey: Self.isEnabledDefaultsKey) }
         set { defaults.set(newValue, forKey: Self.isEnabledDefaultsKey); if !newValue { stop() } }
     }
-    var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
+    var isAccessibilityTrusted: Bool { SystemPrivacyAccess.isAccessibilityTrusted }
     var isInputMonitoringTrusted: Bool {
         if #available(macOS 14.4, *) { return CGPreflightListenEventAccess() }
         return canCreateKeyboardEventTap()
@@ -124,18 +124,13 @@ final class DoubleCommandTapController {
         syncHIDMappings()
     }
     func requestAccessibilityPermission() {
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        _ = SystemPrivacyAccess.requestAccessibilityPermission()
     }
     func requestInputMonitoringPermission() {
         if #available(macOS 14.4, *) { _ = CGRequestListenEventAccess() }
     }
-    func openInputMonitoringSettings() { openSettings("Privacy_ListenEvent") }
-    func openAccessibilitySettings() { openSettings("Privacy_Accessibility") }
-    private func openSettings(_ pane: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-            NSWorkspace.shared.open(url)
-        }
-    }
+    func openInputMonitoringSettings() { _ = SystemPrivacyAccess.openSettings(for: .inputMonitoring) }
+    func openAccessibilitySettings() { _ = SystemPrivacyAccess.openSettings(for: .accessibility) }
     private static let eventMask = CGEventMask(1) << CGEventType.flagsChanged.rawValue
         | CGEventMask(1) << CGEventType.keyDown.rawValue | CGEventMask(1) << CGEventType.keyUp.rawValue
     private func canCreateKeyboardEventTap() -> Bool {
