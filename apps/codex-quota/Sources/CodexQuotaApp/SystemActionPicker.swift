@@ -90,7 +90,12 @@ final class SystemActionPicker: NSView {
             button.contentTintColor = selected ? .controlAccentColor : .labelColor
             button.setAccessibilityValue(selected ? "selected" : "")
         }
-        for (button, flag) in zip(modifierButtons, flags) { button.state = action == nil && selection.flags & flag != 0 ? .on : .off; button.isEnabled = action != nil || !selection.isFunctionKey }
+        // Selecting a preset leaves the custom key in the popup. Fn never accepts modifiers.
+        let allowsModifiers = codes[key.indexOfSelectedItem] != 63
+        for (button, flag) in zip(modifierButtons, flags) {
+            button.state = action == nil && selection.flags & flag != 0 ? .on : .off
+            button.isEnabled = allowsModifiers
+        }
         summary.stringValue = tr("当前选择：", "Selected: ") + (action?.localizedName(language: language) ?? selection.displayString)
         switch action?.id {
         case "captureSelection": detail.stringValue = tr("⌃⌘⇧4 · 选取后复制到剪贴板", "⌃⌘⇧4 · Select and copy to clipboard")

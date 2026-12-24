@@ -21,7 +21,7 @@ final class NotchPreview {
         if state != "missing" {
             model.update(snapshot: QuotaSnapshot(remainingPercent: 36, observedAt: date,
                 resetsAt: date.addingTimeInterval(5 * 86400), windowDuration: 7 * 86400,
-                planName: "Pro", planBadgeName: state == "empty" ? "Pro 5X" : "Pro 20X",
+                planName: "Pro", planBadgeName: state == "empty" ? "Pro 100" : "Pro 200",
                 secondaryWindow: state == "dual" ? QuotaWindow(usedPercent: 18, resetsAt: date.addingTimeInterval(2 * 3600), windowDuration: 5 * 3600) : nil))
         }
         let count = state == "empty" || state == "missing" ? 0 : (state == "many" ? 10 : 6)
@@ -129,7 +129,7 @@ final class NotchPreview {
             resetsAt: date.addingTimeInterval(2 * 3_600 + 18 * 60),
             windowDuration: 5 * 3_600,
             planName: "Pro",
-            planBadgeName: "Pro 20X",
+            planBadgeName: "Pro 200",
             secondaryWindow: QuotaWindow(
                 usedPercent: 36,
                 resetsAt: date.addingTimeInterval(4 * 86_400 + 11 * 3_600),
@@ -169,6 +169,7 @@ final class NotchPreview {
             status: ""
         )
         model.updateStatusBarProviders(triple ? [.codex, .gemini, .claude] : [.codex, .gemini])
+        model.selectQuotaProvider(.codex)
     }
 
     func show() { controller.setEnabled(true, expand: true); controller.keepPreviewVisible(); model.tick(at: date) }
@@ -189,7 +190,7 @@ final class NotchPreview {
     func snapshotStatusPanel(to path: String) throws {
         let view = StatusPanelView(
             model: model, text: AppText(language: .simplifiedChinese), onSettingsMenu: { _ in }, onQuickTools: {},
-            onNodeScores: {}, onOpenResetAnnouncement: {}, canResumeTaskSessions: false,
+            onNodeScores: {}, onOpenResetAnnouncement: {},
             onResumeSession: { _, _ in .unavailable }, onOpenCodexThread: { _ in .unavailable },
             onOpenCLIProcess: { _, _ in .unavailable }, onArchiveTask: { _ in }, onClearCompletedTasks: {},
             onClearFinishedThreads: {}, onToggleSleep: {})

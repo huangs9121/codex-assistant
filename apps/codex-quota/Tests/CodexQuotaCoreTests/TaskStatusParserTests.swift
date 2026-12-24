@@ -65,6 +65,10 @@ enum TaskStatusParserTests {
             run: testDesktopSessionMetaParsing
         ),
         TaskStatusParserTestCase(
+            name: "Codex Desktop originator parses vscode threads and object subagent sources while filtering exec and review",
+            run: testCurrentCodexDesktopSessionMetaParsing
+        ),
+        TaskStatusParserTestCase(
             name: "Codex desktop sessions filter originator classify freshness and cap rows",
             run: testDesktopSessionFilteringAndFreshness
         ),
@@ -523,6 +527,107 @@ enum TaskStatusParserTests {
             && missingFields?.source == .user
             && cli?.createdByCLI == true
             && cli?.title == "CLI"
+    }
+
+    private static func testCurrentCodexDesktopSessionMetaParsing() -> Bool {
+        let now = date("2026-12-23 17:05:00")
+        let mainID = "00000000-0000-4000-8000-000000000001"
+        let agentCreatedID = "00000000-0000-4000-8000-000000000002"
+        let spawnedID = "00000000-0000-4000-8000-000000000003"
+        let nestedOnlyID = "00000000-0000-4000-8000-000000000004"
+        let execID = "00000000-0000-4000-8000-000000000005"
+        let reviewID = "00000000-0000-4000-8000-000000000006"
+        let guardianID = "00000000-0000-4000-8000-000000000007"
+        let orcaID = "00000000-0000-4000-8000-000000000008"
+
+        let desktopUser = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":"vscode","thread_source":"user","id":"\(mainID)","cwd":"/Users/example/Projects/SampleProject"}}
+            """,
+            fileURL: rolloutURL(id: mainID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let agentCreated = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":"vscode","thread_source":"agent_created_thread","id":"\(agentCreatedID)","cwd":"/Users/example/Projects/SampleProject"}}
+            """,
+            fileURL: rolloutURL(id: agentCreatedID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let spawnedSubagent = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":{"subagent":{"thread_spawn":{"parent_thread_id":"\(mainID)","depth":1,"agent_path":"/root/ui","agent_nickname":"Mencius","agent_role":null}}},"thread_source":"subagent","id":"\(spawnedID)","parent_thread_id":"\(mainID)","agent_nickname":"Mencius","agent_path":"/root/ui","cwd":"/Users/example/Projects/SampleProject"}}
+            """,
+            fileURL: rolloutURL(id: spawnedID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let nestedOnlySubagent = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":{"subagent":{"thread_spawn":{"parent_thread_id":"\(mainID)","depth":1,"agent_path":"/root/docs","agent_nickname":"Parfit"}}},"id":"\(nestedOnlyID)","cwd":"/Users/example/Projects/SampleProject"}}
+            """,
+            fileURL: rolloutURL(id: nestedOnlyID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let execSession = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":"exec","thread_source":"user","id":"\(execID)","cwd":"/Users/example/Projects/Example"}}
+            """,
+            fileURL: rolloutURL(id: execID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let reviewSubagent = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":{"subagent":"review"},"thread_source":"subagent","id":"\(reviewID)","parent_thread_id":"\(execID)","cwd":"/Users/example/Projects/Example"}}
+            """,
+            fileURL: rolloutURL(id: reviewID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let guardianSubagent = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"Codex Desktop","source":{"subagent":{"other":"guardian"}},"thread_source":"guardian_review","id":"\(guardianID)","cwd":"/Users/example/Projects/Example"}}
+            """,
+            fileURL: rolloutURL(id: guardianID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+        let orcaSession = CodexDesktopSessionScanner.snapshot(
+            fromSessionMetaLine: """
+            {"type":"session_meta","payload":{"originator":"orca_desktop","source":"vscode","thread_source":"user","id":"\(orcaID)","cwd":"/Users/example/.orca/bots/bot"}}
+            """,
+            fileURL: rolloutURL(id: orcaID),
+            modificationDate: now,
+            now: now,
+            timeZone: shanghai
+        )
+
+        return desktopUser?.title == "SampleProject"
+            && desktopUser?.source == .user
+            && desktopUser?.createdByCLI == false
+            && agentCreated?.title == "SampleProject"
+            && agentCreated?.source == .user
+            && spawnedSubagent?.source == .subagent
+            && spawnedSubagent?.parentThreadID == mainID
+            && spawnedSubagent?.title == "Mencius · ui"
+            && nestedOnlySubagent?.source == .subagent
+            && nestedOnlySubagent?.parentThreadID == mainID
+            && nestedOnlySubagent?.title == "Parfit · docs"
+            && execSession == nil
+            && reviewSubagent == nil
+            && guardianSubagent == nil
+            && orcaSession == nil
     }
 
     private static func testDesktopSessionFilteringAndFreshness() -> Bool {

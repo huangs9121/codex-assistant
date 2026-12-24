@@ -59,7 +59,7 @@ enum QuotaParserTests {
             ("known plan badges distinguish Pro tiers", testKnownPlanBadges),
             ("unknown and missing plan names are nil", testUnknownAndMissingPlanNames),
             ("prolite snapshot carries Pro plan", testProliteSnapshotPlan),
-            ("pro snapshot carries Pro 20X badge", testProSnapshotPlan),
+            ("pro snapshot carries Pro 200 badge", testProSnapshotPlan),
             ("unknown plan keeps snapshot valid", testUnknownPlanKeepsSnapshotValid),
             ("primary window carries its reset", testPrimaryWindowReset),
             ("secondary window carries its reset", testSecondaryWindowReset),
@@ -225,6 +225,7 @@ enum QuotaParserTests {
             ("battery renderer clamps values outside zero through one hundred", testBatteryRendererClamping),
             ("native battery fill changes with percentage", testNativeBatteryFillChanges),
             ("embedded battery renders its value inside the image", testEmbeddedBatteryValueChanges),
+            ("single provider digits include percent only for known values", testSingleProviderPercent),
             ("plain number style renders only the value", testDigitsStyleIsPlain),
             ("segmented battery changes only across segment boundaries", testSegmentedBatteryBoundaries),
             ("battery artwork keeps safe transparent canvas margins", testBatteryCanvasMargins),
@@ -360,11 +361,18 @@ enum QuotaParserTests {
         let cases: [(String, String)] = [
             ("prolite", "Pro"),
             ("pro", "Pro"),
+            ("promax", "Pro"),
             ("plus", "Plus"),
+            ("go", "Go"),
             ("free", "Free"),
             ("team", "Team"),
             ("business", "Business"),
+            ("self_serve_business_prolite", "Business"),
             ("enterprise", "Enterprise"),
+            ("enterprise_cbp_automation", "Enterprise"),
+            ("edu", "Edu"),
+            ("edu_pro", "Edu"),
+            ("education", "Education"),
             ("  PROLITE\n", "Pro")
         ]
         return cases.allSatisfy { rawValue, expected in
@@ -381,10 +389,16 @@ enum QuotaParserTests {
 
     private static func testKnownPlanBadges() -> Bool {
         let cases: [(String, String)] = [
-            ("prolite", "Pro 5X"),
-            ("pro", "Pro 20X"),
+            ("prolite", "Pro 100"),
+            ("pro", "Pro 200"),
+            ("promax", "Pro 500"),
             ("plus", "Plus"),
-            ("  PROLITE\n", "Pro 5X")
+            ("go", "Go"),
+            ("self_serve_business_prolite", "Business Premium"),
+            ("enterprise_cbp_automation", "Enterprise (Automation)"),
+            ("edu_plus", "Edu Plus"),
+            ("edu_pro", "Edu Pro"),
+            ("  PROLITE\n", "Pro 100")
         ]
         return cases.allSatisfy { rawValue, expected in
             expect(PlanInfo.normalizedBadgeName(rawValue), equals: expected)
@@ -396,7 +410,7 @@ enum QuotaParserTests {
             from: tokenCountLine(primary: 40, planType: "prolite")
         )
         return expect(snapshot?.planName, equals: "Pro")
-            && expect(snapshot?.planBadgeName, equals: "Pro 5X")
+            && expect(snapshot?.planBadgeName, equals: "Pro 100")
     }
 
     private static func testUnknownPlanKeepsSnapshotValid() -> Bool {
@@ -414,7 +428,7 @@ enum QuotaParserTests {
         )
         return expect(snapshot?.remainingPercent, equals: 1)
             && expect(snapshot?.planName, equals: "Pro")
-            && expect(snapshot?.planBadgeName, equals: "Pro 20X")
+            && expect(snapshot?.planBadgeName, equals: "Pro 200")
     }
 
     private static func testPrimaryWindowReset() -> Bool {
@@ -785,7 +799,7 @@ enum QuotaParserTests {
                 && expect(snapshot?.secondaryWindow?.usedPercent, equals: 45)
                 && expect(snapshot?.secondaryWindow?.windowDuration, equals: 10_080 * 60)
                 && expect(snapshot?.planName, equals: "Pro")
-                && expect(snapshot?.planBadgeName, equals: "Pro 5X")
+                && expect(snapshot?.planBadgeName, equals: "Pro 100")
                 && expect(
                     snapshot?.secondaryWindow?.resetsAt,
                     equals: Date(timeIntervalSince1970: 1_900_000_000)
@@ -867,7 +881,7 @@ enum QuotaParserTests {
                 equals: Date(timeIntervalSince1970: 1_784_882_768)
             )
             && expect(snapshot?.planName, equals: "Pro")
-            && expect(snapshot?.planBadgeName, equals: "Pro 5X")
+            && expect(snapshot?.planBadgeName, equals: "Pro 100")
     }
 
     private static func testEmptyRoot() -> Bool {
@@ -2659,11 +2673,14 @@ enum QuotaParserTests {
         let renderer = BatteryStatusRenderer()
         let expectedSizes: [BatteryStyle: NSSize] = [
             .native: NSSize(width: 36, height: 16),
-            .embedded: NSSize(width: 34, height: 18),
+            .embedded: NSSize(width: 46, height: 18),
             .segmented: NSSize(width: 40, height: 16),
-            .digits: NSSize(width: 28, height: 18)
+            .digits: NSSize(width: 42, height: 18)
         ]
 
+        var placeholderSizes = expectedSizes
+        placeholderSizes[.digits] = NSSize(width: 28, height: 18)
+        placeholderSizes[.embedded] = NSSize(width: 34, height: 18)
         for style in BatteryStyle.allCases {
             for remainingPercent in [nil, 0, 8, 60, 100] as [Int?] {
                 let image = renderer.presentation(
@@ -2673,7 +2690,7 @@ enum QuotaParserTests {
                 ).batteryImage
                 guard
                     image.isTemplate,
-                    image.size == expectedSizes[style],
+                    image.size == (remainingPercent == nil ? placeholderSizes[style] : expectedSizes[style]),
                     let tiff = image.tiffRepresentation,
                     !tiff.isEmpty
                 else {
@@ -2831,8 +2848,30 @@ enum QuotaParserTests {
                 showsCodexLabel: true
             ).batteryImage
         }
-        return images.allSatisfy { $0.size == NSSize(width: 34, height: 18) }
+        return images.first?.size == NSSize(width: 34, height: 18)
+            && images.dropFirst().allSatisfy { $0.size == NSSize(width: 46, height: 18) }
             && Set(images.compactMap(bitmapData)).count == images.count
+    }
+
+    private static func testSingleProviderPercent() -> Bool {
+        let renderer = BatteryStatusRenderer()
+        for (value, expected) in [(nil as Int?, "--"), (0, "0%"), (96, "96%"), (100, "100%")] {
+            let image = renderer.presentation(
+                style: .digits, remainingPercent: value, showsCodexLabel: false
+            ).batteryImage
+            let label = NSAttributedString(string: expected, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
+                .foregroundColor: NSColor.black.withAlphaComponent(0.9)
+            ])
+            let reference = NSImage(size: image.size, flipped: false) { rect in
+                label.draw(at: NSPoint(x: floor(rect.midX - label.size().width / 2),
+                                       y: floor(rect.midY - label.size().height / 2)))
+                return true
+            }
+            guard let actual = bitmapData(image), actual == bitmapData(reference),
+                  label.size().width + 2 <= image.size.width else { return false }
+        }
+        return true
     }
 
     private static func testDigitsStyleIsPlain() -> Bool {
@@ -2844,8 +2883,8 @@ enum QuotaParserTests {
             compactReset: nil
         )
         guard
-            presentation.batteryImage.size == NSSize(width: 28, height: 18),
-            presentation.image.size == NSSize(width: 30, height: 18),
+            presentation.batteryImage.size == NSSize(width: 42, height: 18),
+            presentation.image.size == NSSize(width: 44, height: 18),
             let bitmap = AlphaBitmap(image: presentation.batteryImage, scale: 2),
             let bounds = bitmap.nonTransparentBounds(threshold: 0.03)
         else {

@@ -43,6 +43,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     }
 
     private let tableView = NSTableView()
+    private lazy var removeButton = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
     private let rulesScrollView = NSScrollView()
     private let enabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
     private let exclusionsButton = HelpButton(title: "", target: nil, action: nil)
@@ -138,7 +139,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         let addButton = HelpButton(image: NSImage(systemSymbolName: "plus", accessibilityDescription: text.addKeyMapping) ?? NSImage(), target: self, action: #selector(addRule))
         addButton.bezelStyle = .rounded
         addButton.setAccessibilityLabel(text.addKeyMapping)
-        let removeButton = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
+        removeButton.isEnabled = false
         removeButton.bezelStyle = .rounded
         removeButton.setAccessibilityLabel(text.removeKeyMapping)
         addButton.toolTip = text.addKeyMapping
@@ -337,6 +338,10 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if notification.object as? NSTableView === tableView {
+            removeButton.isEnabled = rules.indices.contains(tableView.selectedRow)
+            return
+        }
         guard notification.object as? NSTableView === exclusionsTable else { return }
         removeExclusionButton.isEnabled = controller.preferences.excludedApplications.indices.contains(exclusionsTable.selectedRow)
     }
@@ -607,7 +612,8 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         let segment = sender.tag % 2
         let selected = sender.titleOfSelectedItem.flatMap { title in MouseGestureDirection.allCases.first { $0.symbol == title } }
         if segment == 0 {
-            rules[row].gesture = selected.map { [$0] } ?? [.down]
+            guard let selected else { return }
+            rules[row].gesture = [selected] + rules[row].gesture.dropFirst()
         } else if let selected {
             let first = rules[row].gesture.first ?? .down
             rules[row].gesture = [first, selected]

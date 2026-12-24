@@ -84,6 +84,7 @@ final class StatusPanelModel: ObservableObject {
         let providers = statusBarProviders.isEmpty ? [selectedQuotaProvider] : statusBarProviders
         return providers.compactMap { quotaSnapshot(for: $0)?.observedAt }.max()
     }
+    @Published var canResumeTaskSessions = false
     @Published private(set) var tasks: [TaskStatusSnapshot] = []
     @Published private(set) var desktopThreads: [CodexDesktopThreadSnapshot] = []
     @Published private(set) var desktopThreadGroups: [CodexDesktopThreadGroup] = []
@@ -182,20 +183,20 @@ final class StatusPanelModel: ObservableObject {
 
     func swapIslandDualSides() { setIslandDualLeft(islandDualLeft == .codex ? .claude : .codex) }
 
-    var canClearClaudeSessions: Bool { claudeSessions.contains { $0.status == .completed } }
-    var canClearGeminiSessions: Bool { geminiSessions.contains { $0.status == .completed } }
+    @Published private(set) var canClearClaudeSessions = false
+    @Published private(set) var canClearGeminiSessions = false
 
     func updateClaudeSessions(_ sessions: [ClaudeCodeSession]) {
         scannedClaudeSessions = sessions
-        // Forget hidden ids that no longer exist so the list cannot grow without bound.
-        let known = hiddenClaudeSessionIDs.intersection(sessions.map(\.id))
+        // A new active turn makes a previously cleared conversation eligible again.
+        let known = hiddenClaudeSessionIDs.intersection(sessions.filter { $0.status == .completed }.map(\.id))
         if known != hiddenClaudeSessionIDs { setHiddenClaudeSessionIDs(known) }
         applyClaudeSessions()
     }
 
     /// Hides completed sessions from this list only; Claude itself keeps them.
     func hideCompletedClaudeSessions() {
-        setHiddenClaudeSessionIDs(hiddenClaudeSessionIDs.union(claudeSessions.filter { $0.status == .completed }.map(\.id)))
+        setHiddenClaudeSessionIDs(Set(scannedClaudeSessions.filter { $0.status == .completed }.map(\.id)))
         applyClaudeSessions()
     }
 
@@ -206,21 +207,23 @@ final class StatusPanelModel: ObservableObject {
 
     private func applyClaudeSessions() {
         let visible = ClaudeCodeSessionParser.visible(scannedClaudeSessions, hiddenIDs: hiddenClaudeSessionIDs, limit: 10)
-        guard claudeSessions != visible else { return }
+        let canClear = scannedClaudeSessions.contains { $0.status == .completed && !hiddenClaudeSessionIDs.contains($0.id) }
+        guard claudeSessions != visible || canClear != canClearClaudeSessions else { return }
+        canClearClaudeSessions = canClear
         claudeSessions = visible
         notifyContentChange()
     }
 
     func updateGeminiSessions(_ sessions: [AntigravitySession]) {
         scannedGeminiSessions = sessions
-        let known = hiddenGeminiSessionIDs.intersection(sessions.map(\.id))
+        let known = hiddenGeminiSessionIDs.intersection(sessions.filter { $0.status == .completed }.map(\.id))
         if known != hiddenGeminiSessionIDs { setHiddenGeminiSessionIDs(known) }
         applyGeminiSessions()
     }
 
     /// Hides completed Antigravity sessions from this list only; Antigravity itself keeps them.
     func hideCompletedGeminiSessions() {
-        setHiddenGeminiSessionIDs(hiddenGeminiSessionIDs.union(geminiSessions.filter { $0.status == .completed }.map(\.id)))
+        setHiddenGeminiSessionIDs(Set(scannedGeminiSessions.filter { $0.status == .completed }.map(\.id)))
         applyGeminiSessions()
     }
 
@@ -231,7 +234,9 @@ final class StatusPanelModel: ObservableObject {
 
     private func applyGeminiSessions() {
         let visible = AntigravitySessionParser.visible(scannedGeminiSessions, hiddenIDs: hiddenGeminiSessionIDs, limit: 10)
-        guard geminiSessions != visible else { return }
+        let canClear = scannedGeminiSessions.contains { $0.status == .completed && !hiddenGeminiSessionIDs.contains($0.id) }
+        guard geminiSessions != visible || canClear != canClearGeminiSessions else { return }
+        canClearGeminiSessions = canClear
         geminiSessions = visible
         notifyContentChange()
     }
@@ -355,7 +360,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
     static let panelWidth: CGFloat = 332
 
     private let popover = NSPopover()
-    private let hostingController: NSHostingController<StatusPanelView>
+    let hostingController: NSHostingController<StatusPanelView>
     private let model: StatusPanelModel
     private weak var statusButton: NSStatusBarButton?
     private var countdownTimer: Timer?
@@ -370,7 +375,6 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
         onNodeScores: @escaping () -> Void,
         onDisplaySleep: @escaping () -> Void,
         onOpenResetAnnouncement: @escaping () -> Void,
-        canResumeTaskSessions: Bool,
         onResumeSession: @escaping (String, Bool) -> TaskResumeActionResult,
         onOpenCodexThread: @escaping (CodexDesktopThreadSnapshot) -> CodexThreadOpenActionResult,
         onOpenCLIProcess: @escaping (String, CodexCLIProcess) -> CodexCLIProcessOpenActionResult,
@@ -402,7 +406,6 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
                     onDisplaySleep()
                 },
                 onOpenResetAnnouncement: onOpenResetAnnouncement,
-                canResumeTaskSessions: canResumeTaskSessions,
                 onResumeSession: onResumeSession,
                 onOpenCodexThread: onOpenCodexThread,
                 onOpenCLIProcess: onOpenCLIProcess,
