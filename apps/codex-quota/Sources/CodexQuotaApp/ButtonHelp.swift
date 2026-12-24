@@ -174,7 +174,7 @@ private struct ButtonHelpAnchor: NSViewRepresentable {
     static func dismantleNSView(_ view: HelpAnchorView, coordinator: ()) { ButtonHelpPresenter.shared.dismiss(for: view) }
 }
 
-private final class HelpAnchorView: NSView {
+final class HelpAnchorView: NSView {
     var text = ""
     var resetTime: ResetTimeHelp?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

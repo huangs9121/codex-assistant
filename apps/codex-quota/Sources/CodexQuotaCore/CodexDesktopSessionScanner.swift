@@ -206,21 +206,13 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
                     return snapshot
                 }
             }
-            if cached.snapshot == nil,
-               Self.firstLine(in: handle) == cached.metaLine {
-                cached.stamp = stamp
-                cached.modified = modified
-                cached.age = age
-                snapshotCache[url] = cached
-                return nil
-            }
         }
         guard let line = Self.firstLine(in: handle) else {
             snapshotCache.removeValue(forKey: url)
             return nil
         }
         guard Self.supportedSessionMeta(from: line) != nil else {
-            snapshotCache[url] = CachedSession(stamp: stamp, modified: modified, metaLine: line,
+            snapshotCache[url] = CachedSession(stamp: stamp, modified: modified, metaLine: nil,
                                                cursor: nil, snapshot: nil, age: age)
             return nil
         }
@@ -251,6 +243,8 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
                 .min(by: { $0.value.age < $1.value.age }) else { break }
             pendingBytes -= oldest.value.cursor?.pending.count ?? 0
             var entry = oldest.value
+            // Only incremental reads need the original header for comparison.
+            entry.metaLine = nil
             entry.cursor = nil
             snapshotCache[oldest.key] = entry
             cursorCount -= 1
@@ -387,7 +381,9 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
               matchingID == nil || matchingID == id else { return nil }
 
         let activity = activity()
-        let source: CodexDesktopThreadSource = payload.threadSource == "subagent"
+        let spawnedSubagent = payload.spawnedSubagent
+        let source: CodexDesktopThreadSource =
+            (payload.threadSource == "subagent" || spawnedSubagent != nil)
             ? .subagent
             : .user
         let filenameStartedAt = rolloutFilenameDate(
@@ -406,18 +402,19 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
 
         return CodexDesktopThreadSnapshot(
             id: id,
-            parentThreadID: normalized(payload.parentThreadID),
+            parentThreadID: normalized(payload.parentThreadID)
+                ?? normalized(spawnedSubagent?.parentThreadID),
             title: displayName(
                 source: source,
                 cwd: payload.cwd,
-                agentNickname: payload.agentNickname,
-                agentPath: payload.agentPath
+                agentNickname: payload.agentNickname ?? spawnedSubagent?.agentNickname,
+                agentPath: payload.agentPath ?? spawnedSubagent?.agentPath
             ),
             source: source,
             startedAt: startedAt,
             lastActiveAt: activity.lastActiveAt ?? modificationDate,
             status: status,
-            createdByCLI: payload.originator == "codex-tui" && payload.source == "cli"
+            createdByCLI: payload.originator == "codex-tui" && payload.source == .string("cli")
         )
     }
 
@@ -474,9 +471,71 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
         }.values)
     }
 
+    private static let supportedDesktopOriginators: Set<String> = [
+        "codex_work_desktop",
+        "Codex Desktop"
+    ]
+
     private struct SessionMetaEnvelope: Decodable {
         let type: String?
         let payload: Payload?
+
+        enum SessionSource: Equatable, Decodable {
+            case string(String)
+            case subagentThreadSpawn(ThreadSpawn)
+            case other
+
+            struct ThreadSpawn: Equatable, Decodable {
+                let parentThreadID: String?
+                let agentNickname: String?
+                let agentPath: String?
+
+                enum CodingKeys: String, CodingKey {
+                    case parentThreadID = "parent_thread_id"
+                    case agentNickname = "agent_nickname"
+                    case agentPath = "agent_path"
+                }
+            }
+
+            private struct SubagentWrapper: Decodable {
+                let subagent: SubagentValue?
+            }
+
+            private enum SubagentValue: Decodable {
+                case threadSpawn(ThreadSpawn)
+                case other
+
+                private struct SpawnWrapper: Decodable {
+                    let threadSpawn: ThreadSpawn?
+
+                    enum CodingKeys: String, CodingKey {
+                        case threadSpawn = "thread_spawn"
+                    }
+                }
+
+                init(from decoder: Decoder) throws {
+                    let container = try decoder.singleValueContainer()
+                    if let wrapper = try? container.decode(SpawnWrapper.self),
+                       let spawn = wrapper.threadSpawn {
+                        self = .threadSpawn(spawn)
+                    } else {
+                        self = .other
+                    }
+                }
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let value = try? container.decode(String.self) {
+                    self = .string(value)
+                } else if let wrapper = try? container.decode(SubagentWrapper.self),
+                          case let .threadSpawn(spawn)? = wrapper.subagent {
+                    self = .subagentThreadSpawn(spawn)
+                } else {
+                    self = .other
+                }
+            }
+        }
 
         struct Payload: Decodable {
             let originator: String?
@@ -486,7 +545,12 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
             let cwd: String?
             let agentNickname: String?
             let agentPath: String?
-            let source: String?
+            let source: SessionSource?
+
+            var spawnedSubagent: SessionSource.ThreadSpawn? {
+                guard case let .subagentThreadSpawn(spawn)? = source else { return nil }
+                return spawn
+            }
 
             enum CodingKeys: String, CodingKey {
                 case originator
@@ -506,9 +570,22 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
                                                         from: Data(line.utf8)),
               envelope.type == "session_meta",
               let payload = envelope.payload,
-              (payload.originator == "codex_work_desktop"
-                  || (payload.originator == "codex-tui" && payload.source == "cli")),
               normalized(payload.id) != nil else { return nil }
+        let isDesktopSession: Bool
+        if let originator = payload.originator,
+           supportedDesktopOriginators.contains(originator),
+           payload.threadSource != "guardian_review" {
+            switch payload.source {
+            case nil, .string("vscode"), .subagentThreadSpawn:
+                isDesktopSession = true
+            case .string, .other:
+                isDesktopSession = false
+            }
+        } else {
+            isDesktopSession = false
+        }
+        let isCLISession = payload.originator == "codex-tui" && payload.source == .string("cli")
+        guard isDesktopSession || isCLISession else { return nil }
         return payload
     }
 
@@ -588,7 +665,7 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
     private struct CachedSession {
         var stamp: FileStamp
         var modified: Date
-        let metaLine: String?
+        var metaLine: String?
         var cursor: ActivityCursor?
         var snapshot: CodexDesktopThreadSnapshot?
         var age: UInt64
@@ -680,9 +757,20 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
             ?? ActivitySummary(lastActiveAt: modificationDate)
     }
 
+    private static let taskStartedMarker = Data("\"task_started\"".utf8)
+    private static let taskCompleteMarker = Data("\"task_complete\"".utf8)
+    private static let turnAbortedMarker = Data("\"turn_aborted\"".utf8)
+
+    private static func mayContainActivityEvent(_ line: Data) -> Bool {
+        line.range(of: taskStartedMarker) != nil
+            || line.range(of: taskCompleteMarker) != nil
+            || line.range(of: turnAbortedMarker) != nil
+    }
+
     private static func fold(_ line: Data, into summary: inout ActivitySummary,
                              modificationDate: Date) {
-            guard let event = try? JSONDecoder().decode(ActivityEnvelope.self, from: line),
+            guard mayContainActivityEvent(line),
+                let event = try? JSONDecoder().decode(ActivityEnvelope.self, from: line),
                 let payload = event.payload,
                 let type = payload.type,
                 ["task_started", "task_complete", "turn_aborted"].contains(type)
@@ -722,13 +810,16 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
         in data: Data,
         skippingFirstLine: Bool
     ) -> Bool {
-        let lines = String(decoding: data, as: UTF8.self)
-            .split(separator: "\n", omittingEmptySubsequences: true)
+        guard data.range(of: taskStartedMarker) != nil else {
+            return false
+        }
+        let lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
         return lines.dropFirst(skippingFirstLine ? 1 : 0).contains { line in
             guard
+                line.range(of: taskStartedMarker) != nil,
                 let event = try? JSONDecoder().decode(
                     ActivityEnvelope.self,
-                    from: Data(line.utf8)
+                    from: Data(line)
                 ),
                 let payload = event.payload,
                 payload.type == "task_started",
@@ -762,7 +853,7 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
             return nil
         }
         var line = Data()
-        while line.count < 64 * 1024 {
+        while line.count < 256 * 1024 {
             guard
                 let chunk = try? handle.read(upToCount: 4 * 1024),
                 !chunk.isEmpty

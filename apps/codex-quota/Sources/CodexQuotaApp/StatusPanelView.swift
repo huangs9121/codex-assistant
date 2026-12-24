@@ -13,7 +13,6 @@ struct StatusPanelView: View {
     let onNodeScores: () -> Void
     var onDisplaySleep: () -> Void = {}
     let onOpenResetAnnouncement: () -> Void
-    let canResumeTaskSessions: Bool
     let onResumeSession: (String, Bool) -> TaskResumeActionResult
     let onOpenCodexThread: (CodexDesktopThreadSnapshot) -> CodexThreadOpenActionResult
     let onOpenCLIProcess: (String, CodexCLIProcess) -> CodexCLIProcessOpenActionResult
@@ -286,7 +285,7 @@ struct StatusPanelView: View {
                     task: task,
                     now: model.now,
                     text: text,
-                    canResumeTaskSessions: canResumeTaskSessions,
+                    canResumeTaskSessions: model.canResumeTaskSessions,
                     onResumeSession: onResumeSession,
                     onArchiveTask: onArchiveTask
                 )
@@ -1167,7 +1166,7 @@ private struct TaskStatusRow: View {
     private var sessionUUID: String? {
         guard let value = task.sessionUUID?.trimmingCharacters(
             in: .whitespacesAndNewlines
-        ), !value.isEmpty else {
+        ), UUID(uuidString: value) != nil else {
             return nil
         }
         return value
@@ -1237,7 +1236,7 @@ private struct TaskStatusRow: View {
             .focused($isContinueFocused)
             .opacity(showsActionButtons ? (canContinue ? 1 : 0.35) : 0)
             .allowsHitTesting(showsActionButtons)
-            .buttonHelp(text.continueTask)
+            .buttonHelp(canResumeTaskSessions ? text.continueTask : text.codexCLIUnavailable)
             .accessibilityLabel(text.continueTask)
 
             Button {

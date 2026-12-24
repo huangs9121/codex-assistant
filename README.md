@@ -8,7 +8,7 @@
 
 原生 macOS 工具，应用内使用「趁手」名称，安装包和更新路径保留 Codex Quota。可选菜单栏或灵动岛入口，查看 Codex、Claude 额度与任务，菜单栏还支持 Gemini，并使用鼠标滚轮反转、右键手势、按键映射和防睡眠功能。
 
-当前正式版为 **1.6.1 / 31**。适配 macOS 27.3「系统与 App 保护覆盖」权限，精简顶部菜单栏数字显示（去掉 `%` 百分号），并修复单窗口额度卡片重置时间对齐。详见 [更新日志](docs/releases/v1.6.1.md)。
+当前正式版为 **1.6.2 / 32**。修复 Codex 会话清理、按键映射和手势编辑等问题，适配新版桌面会话记录，恢复单平台菜单栏的百分号。详见 [更新日志](docs/releases/v1.6.2.md)。
 
 #### 它解决什么问题
 
@@ -121,9 +121,9 @@ outputs/Codex Quota-arm64.zip
 outputs/Codex Quota-arm64.zip.sha256
 ```
 
-若系统选中了 Command Line Tools，脚本优先使用本机完整 Xcode 的 SwiftUI 工具链。可通过 `DEVELOPER_DIR` 或 `CODEX_QUOTA_SDK` 显式覆盖。单独运行核心测试可给脚本传入 `--test-only`。
+若系统选中了 Command Line Tools，脚本优先使用本机完整 Xcode 的 SwiftUI 工具链。可通过 `DEVELOPER_DIR` 或 `CODEX_QUOTA_SDK` 显式覆盖。仅运行核心和应用交互测试、跳过打包时，可给脚本传入 `--test-only`。
 
-构建脚本会运行核心测试、验证 arm64 应用签名和 ZIP，并生成校验文件。可在 `outputs/` 内运行 `shasum -a 256 -c "Codex Quota-arm64.zip.sha256"` 核对安装包。
+构建脚本会运行核心和应用交互测试、验证 arm64 应用签名和 ZIP，并生成校验文件。可在 `outputs/` 内运行 `shasum -a 256 -c "Codex Quota-arm64.zip.sha256"` 核对安装包。
 
 ## 重置动态数据来源
 

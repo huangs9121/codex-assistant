@@ -127,22 +127,23 @@ public struct BatteryStatusRenderer {
         language: AppLanguage = .simplifiedChinese
     ) -> StatusPresentation {
         let percent = remainingPercent.map { min(max($0, 0), 100) }
+        let percentageText = percent.map { "\($0)%" } ?? "--"
         let batteryImage: NSImage
         switch style {
         case .native:
             batteryImage = nativeImage(percent: percent)
         case .embedded:
-            batteryImage = embeddedImage(percent: percent)
+            batteryImage = embeddedImage(value: percentageText)
         case .segmented:
             batteryImage = segmentedImage(percent: percent)
         case .digits:
-            batteryImage = digitsImage(percent: percent)
+            batteryImage = digitsImage(value: percentageText)
         }
         batteryImage.isTemplate = true
 
         let image = statusImage(
             style: style,
-            percent: percent,
+            percentageText: percentageText,
             identityMode: identityMode,
             compactReset: compactReset,
             provider: provider,
@@ -192,7 +193,7 @@ public struct BatteryStatusRenderer {
 
     private func statusImage(
         style: BatteryStyle,
-        percent: Int?,
+        percentageText: String,
         identityMode: StatusIdentityMode,
         compactReset: String?,
         provider: QuotaProvider,
@@ -207,7 +208,7 @@ public struct BatteryStatusRenderer {
         ]
         let label = NSAttributedString(string: provider.title, attributes: attributes)
         let percentage = NSAttributedString(
-            string: percent.map(String.init) ?? "--",
+            string: percentageText,
             attributes: attributes
         )
         let suffix = compactReset.map {
@@ -310,10 +311,11 @@ public struct BatteryStatusRenderer {
         }
     }
 
-    private func embeddedImage(percent: Int?) -> NSImage {
-        image(size: NSSize(width: 34, height: 18)) { _ in
+    private func embeddedImage(value: String) -> NSImage {
+        let canvasWidth: CGFloat = value == "--" ? 34 : 46
+        return image(size: NSSize(width: canvasWidth, height: 18)) { _ in
             let badge = NSBezierPath(
-                roundedRect: NSRect(x: 2, y: 2, width: 30, height: 14),
+                roundedRect: NSRect(x: 2, y: 2, width: canvasWidth - 4, height: 14),
                 xRadius: 4,
                 yRadius: 4
             )
@@ -323,7 +325,6 @@ public struct BatteryStatusRenderer {
             badge.lineWidth = 1.5
             badge.stroke()
 
-            let value = percent.map(String.init) ?? "--"
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold),
                 .foregroundColor: NSColor.black.withAlphaComponent(0.9)
@@ -331,7 +332,7 @@ public struct BatteryStatusRenderer {
             let attributedValue = NSAttributedString(string: value, attributes: attributes)
             let valueSize = attributedValue.size()
             attributedValue.draw(at: NSPoint(
-                x: 17 - valueSize.width / 2,
+                x: (canvasWidth - valueSize.width) / 2,
                 y: 9 - valueSize.height / 2
             ))
         }
@@ -364,10 +365,10 @@ public struct BatteryStatusRenderer {
         }
     }
 
-    private func digitsImage(percent: Int?) -> NSImage {
-        let canvasWidth: CGFloat = 28
+    private func digitsImage(value: String) -> NSImage {
+        // Reserve space for 100% so the reset time stays put as usage changes.
+        let canvasWidth: CGFloat = value == "--" ? 28 : 42
         return image(size: NSSize(width: canvasWidth, height: 18)) { _ in
-            let value = percent.map(String.init) ?? "--"
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium),
                 .foregroundColor: NSColor.black.withAlphaComponent(0.9)
@@ -638,7 +639,7 @@ public struct BatteryStatusRenderer {
                 let valueY = midY - rowFont.capHeight / 2 + rowFont.descender
                 row.valueText.draw(at: NSPoint(x: valueX, y: valueY))
 
-                if showsStackedMiniBars, let secondary = row.secondaryPercent {
+                if showsStackedMiniBars, let barPercent = row.secondaryPercent ?? row.percent {
                     let barX = valueX + stackedValueWidth + miniBarGap
                     let barRect = NSRect(
                         x: barX,
@@ -646,7 +647,7 @@ public struct BatteryStatusRenderer {
                         width: miniBarWidth,
                         height: miniBarHeight
                     )
-                    Self.drawMiniProgressBar(in: barRect, percent: secondary)
+                    Self.drawMiniProgressBar(in: barRect, percent: barPercent)
                 }
             }
 

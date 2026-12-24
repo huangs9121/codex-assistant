@@ -43,6 +43,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     }
 
     private let tableView = NSTableView()
+    private lazy var removeButton = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
     private let rulesScrollView = NSScrollView()
     private let enabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
     private let exclusionsButton = HelpButton(title: "", target: nil, action: nil)
@@ -138,7 +139,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         let addButton = HelpButton(image: NSImage(systemSymbolName: "plus", accessibilityDescription: text.addKeyMapping) ?? NSImage(), target: self, action: #selector(addRule))
         addButton.bezelStyle = .rounded
         addButton.setAccessibilityLabel(text.addKeyMapping)
-        let removeButton = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
+        removeButton.isEnabled = false
         removeButton.bezelStyle = .rounded
         removeButton.setAccessibilityLabel(text.removeKeyMapping)
         addButton.toolTip = text.addKeyMapping
@@ -337,6 +338,10 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if notification.object as? NSTableView === tableView {
+            removeButton.isEnabled = rules.indices.contains(tableView.selectedRow)
+            return
+        }
         guard notification.object as? NSTableView === exclusionsTable else { return }
         removeExclusionButton.isEnabled = controller.preferences.excludedApplications.indices.contains(exclusionsTable.selectedRow)
     }
@@ -365,8 +370,14 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         guard visibleWidth > 0, tableView.tableColumns.count == 6 else { return }
         // Keep a reserve for native cell insets and a non-overlay scrollbar.
         let extra = max(0, floor(visibleWidth - 510 - 6 * 17 - 20))
-        tableView.tableColumns[1].width = 92 + floor(extra * 0.3)
-        tableView.tableColumns[3].width = 96 + ceil(extra * 0.7)
+        tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.filter.rawValue))?.width = 92 + floor(extra * 0.3)
+        tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.note.rawValue))?.width = 96 + ceil(extra * 0.7)
+    }
+
+    private func reloadRule(_ row: Int, column: Column) {
+        let index = tableView.column(withIdentifier: NSUserInterfaceItemIdentifier(column.rawValue))
+        guard index >= 0, rules.indices.contains(row) else { return }
+        tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: index))
     }
 
     private func columnTitle(_ column: Column) -> String {
@@ -538,12 +549,12 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     @objc private func recordShortcut(_ sender: NSButton) {
         if recordingRow == sender.tag {
             stopRecording()
-            tableView.reloadData(forRowIndexes: IndexSet(integer: sender.tag), columnIndexes: IndexSet(integer: 2))
+            reloadRule(sender.tag, column: .action)
             return
         }
         stopRecording()
         recordingRow = sender.tag
-        tableView.reloadData(forRowIndexes: IndexSet(integer: sender.tag), columnIndexes: IndexSet(integer: 2))
+        reloadRule(sender.tag, column: .action)
         shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard
                 let self,
@@ -554,7 +565,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
             }
             if event.keyCode == 53 {
                 self.stopRecording()
-                self.tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 2))
+                self.reloadRule(row, column: .action)
                 return nil
             }
             let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.intersection(.deviceIndependentFlagsMask).rawValue))
@@ -563,7 +574,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
             self.rules[row].modifierFlags = flags.rawValue
             self.saveRules()
             self.stopRecording()
-            self.tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 2))
+            self.reloadRule(row, column: .action)
             return nil
         }
     }
@@ -583,6 +594,13 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         second.insertItem(withTitle: text.none, at: 0)
         first.selectItem(withTitle: rules[row].gesture.first?.symbol ?? MouseGestureDirection.down.symbol)
         second.selectItem(withTitle: rules[row].gesture.dropFirst().first?.symbol ?? text.none)
+        // The recognizer folds consecutive movements in the same direction.
+        first.autoenablesItems = false
+        second.autoenablesItems = false
+        if let next = rules[row].gesture.dropFirst().first {
+            first.item(withTitle: next.symbol)?.isEnabled = false
+        }
+        second.item(withTitle: (rules[row].gesture.first ?? .down).symbol)?.isEnabled = false
         first.tag = row * 2
         second.tag = row * 2 + 1
         first.toolTip = text.language == .simplifiedChinese
@@ -606,8 +624,14 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         guard rules.indices.contains(row) else { return }
         let segment = sender.tag % 2
         let selected = sender.titleOfSelectedItem.flatMap { title in MouseGestureDirection.allCases.first { $0.symbol == title } }
+        let other = segment == 0 ? rules[row].gesture.dropFirst().first : (rules[row].gesture.first ?? .down)
+        if let selected, selected == other {
+            reloadRule(row, column: .gesture)
+            return
+        }
         if segment == 0 {
-            rules[row].gesture = selected.map { [$0] } ?? [.down]
+            guard let selected else { return }
+            rules[row].gesture = [selected] + rules[row].gesture.dropFirst()
         } else if let selected {
             let first = rules[row].gesture.first ?? .down
             rules[row].gesture = [first, selected]
@@ -615,7 +639,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
             rules[row].gesture = Array(rules[row].gesture.prefix(1))
         }
         saveRules()
-        tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
+        reloadRule(row, column: .gesture)
     }
 
     @objc private func openAccessibilitySettings() {
@@ -768,10 +792,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         }
         saveRules()
         appPickerPopover.close()
-        tableView.reloadData(
-            forRowIndexes: IndexSet(integer: target),
-            columnIndexes: IndexSet(integer: 1)
-        )
+        reloadRule(target, column: .filter)
     }
 
     private func makeManualShortcutView() -> NSView {
@@ -834,7 +855,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         refreshManualPreview()
     }
 
-    @objc private func saveManualShortcut() { guard let row = manualRow else { return }; rules[row].keyCode = manualKeyCode; rules[row].modifierFlags = manualFlags; saveRules(); manualPopover.close(); tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 2)) }
+    @objc private func saveManualShortcut() { guard let row = manualRow else { return }; rules[row].keyCode = manualKeyCode; rules[row].modifierFlags = manualFlags; saveRules(); manualPopover.close(); reloadRule(row, column: .action) }
     private func refreshManualPreview() { manualPreview.stringValue = shortcutDisplayString(keyCode: manualKeyCode, flags: manualFlags) }
 
     private func shortcutDisplayString(keyCode: UInt16, flags: UInt64) -> String {

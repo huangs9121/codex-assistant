@@ -27,6 +27,10 @@ let package = Package(
             name: "CodexQuotaSleepHelper",
             dependencies: ["CodexQuotaCore"]
         ),
+        .testTarget(
+            name: "CodexQuotaAppTests",
+            dependencies: ["CodexQuotaApp", "CodexQuotaCore"]
+        ),
         .executableTarget(
             name: "CodexQuotaCoreTests",
             dependencies: ["CodexQuotaCore", "CodexQuotaUI"],

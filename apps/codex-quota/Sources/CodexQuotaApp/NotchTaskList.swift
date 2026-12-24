@@ -216,6 +216,8 @@ struct NotchTaskList: View {
         let title = task.taskName
             ?? (task.isBackgroundTask ? text.backgroundTask : text.unknownTask)
         let sessionUUID = normalizedUUID(task.sessionUUID)
+        let canResume = sessionUUID != nil && model.canResumeTaskSessions
+        let hint = sessionUUID == nil ? unavailableResumeTitle : (canResume ? resumeTitle : text.codexCLIUnavailable)
 
         return Group {
             if let sessionUUID {
@@ -225,7 +227,8 @@ struct NotchTaskList: View {
                     taskRowLabel(task, title: title)
                 }
                 .buttonStyle(.plain)
-                .buttonHelp(resumeTitle)
+                .disabled(!canResume)
+                .buttonHelp(hint)
             } else {
                 taskRowLabel(task, title: title)
             }
@@ -235,13 +238,13 @@ struct NotchTaskList: View {
                 guard let sessionUUID else { return }
                 _ = onResumeSession(sessionUUID, false)
             }
-            .disabled(sessionUUID == nil)
+            .disabled(!canResume)
 
             Button(copyResumeTitle) {
                 guard let sessionUUID else { return }
                 _ = onResumeSession(sessionUUID, true)
             }
-            .disabled(sessionUUID == nil)
+            .disabled(!canResume)
 
             Divider()
 
@@ -252,7 +255,7 @@ struct NotchTaskList: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(title + "，" + taskStatusTitle(task.status))
-        .accessibilityHint(sessionUUID == nil ? unavailableResumeTitle : resumeTitle)
+        .accessibilityHint(hint)
     }
 
     private func taskRowLabel(

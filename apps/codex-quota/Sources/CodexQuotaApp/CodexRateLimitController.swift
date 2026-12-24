@@ -30,7 +30,7 @@ final class CodexRateLimitController {
             case .cliMissing: "未找到 Codex 命令行（ChatGPT 或 Codex 应用内）"
             case .launchFailed: "无法启动 Codex 命令行"
             case .exited: "Codex 命令行意外退出"
-            case .timedOut: "Codex 在 8 秒内没有返回额度"
+            case .timedOut: "Codex 在 \(Int(CodexRateLimitController.responseTimeout)) 秒内没有返回额度"
             case .busy: "上一次读取尚未结束"
             case let .serverError(message) where Self.isNetworkError(message):
                 "无法连接 ChatGPT 服务器，请检查网络或代理（\(message)）"
@@ -41,7 +41,7 @@ final class CodexRateLimitController {
     }
 
     private static let initializeRequestID = 1
-    private static let responseTimeout: TimeInterval = 8
+    private nonisolated static let responseTimeout: TimeInterval = 25
     private static let maximumLineBytes = 1_024 * 1_024
 
     private var process: Process?

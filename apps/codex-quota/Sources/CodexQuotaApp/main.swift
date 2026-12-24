@@ -114,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var preferences = DisplayPreferences(defaults: .standard)
     private let renderer = BatteryStatusRenderer()
     private let settingsMenu = NSMenu()
-    private let panelModel = StatusPanelModel()
+    private let panelModel: StatusPanelModel
     private let sessionsRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".codex/sessions", isDirectory: true)
     private let refreshQueue = DispatchQueue(
@@ -242,8 +242,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         editingGeminiOnIsland ? .gemini : panelModel.selectedQuotaProvider
     }
     private let nodeScoreWindowController = NodeScoreWindowController()
-    private let taskStatusController = TaskStatusController()
-    private lazy var panelController = StatusPanelController(
+    private let taskStatusController: TaskStatusController
+    private let openResetURL: (URL) -> Void
+
+    init(panelModel: StatusPanelModel = StatusPanelModel(),
+         taskStatusController: TaskStatusController = TaskStatusController(),
+         openResetURL: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) }) {
+        self.openResetURL = openResetURL
+        self.panelModel = panelModel
+        self.taskStatusController = taskStatusController
+        super.init()
+    }
+
+    private(set) lazy var panelController = StatusPanelController(
         model: panelModel,
         text: text,
         onSettingsMenu: { [weak self] view in
@@ -263,7 +274,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         onOpenResetAnnouncement: { [weak self] in
             self?.openCurrentResetAnnouncement()
         },
-        canResumeTaskSessions: TaskStatusController.codexExecutableURL() != nil,
         onResumeSession: { [weak self] sessionUUID, copyOnly in
             self?.resumeTaskSession(
                 sessionUUID: sessionUUID,
@@ -279,8 +289,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         onArchiveTask: { [weak self] task in
             self?.archiveTask(task)
         },
-        onClearCompletedTasks: { [weak self] in self?.confirmClearCompletedTasks() },
-        onClearFinishedThreads: {},
+        onClearCompletedTasks: { [weak self] in self?.confirmClearCompletedTasks(in: .menuBar) },
+        onClearFinishedThreads: { [weak self] in self?.clearFinishedDesktopThreads() },
         onToggleSleep: { [weak self] in
             self?.toggleTaskSleep()
         },
@@ -289,7 +299,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         onOpenGeminiSettings: { [weak self] in self?.openGeminiQuotaSettings() }
     )
 
-    private lazy var notchController: NotchPanelController = NotchPanelController(model: panelModel, text: text, actions: NotchActions(
+    private lazy var notchController: NotchPanelController = NotchPanelController(model: panelModel, text: text, actions: notchActions)
+    private(set) lazy var notchActions: NotchActions = NotchActions(
         settings: { [weak self] view in
             self?.showSettingsMenu(relativeTo: view)
         },
@@ -308,9 +319,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         thread: { [weak self] in self?.openCodexThread($0) ?? .unavailable },
         cli: { [weak self] id, process in self?.openCLIProcess(id: id, process: process) ?? .unavailable },
         archive: { [weak self] in self?.archiveTask($0) },
-        clear: { [weak self] in self?.confirmClearCompletedTasks() },
+        clear: { [weak self] in self?.confirmClearCompletedTasks(in: .island) },
         claude: { [weak self] in self?.openClaudeSession($0) }
-    ))
+    )
 
     private func setPanelDisplayMode(_ mode: PanelDisplayMode, reveal: Bool = true) {
         preferences.panelDisplayMode = mode
@@ -430,7 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func confirmClearCompletedClaudeSessions() {
         guard confirmClear(
             title: "清理已完成的 Claude 会话？",
-            detail: "只从趁手的列表中隐藏，不会归档或删除 Claude 里的会话；运行中的会话仍会显示。",
+            detail: "隐藏趁手已读取的全部已完成会话，包括列表外的记录。保留运行中和等待中的会话，不删除 Claude 原始记录。",
             skipKey: "skipClearClaudeSessionsConfirmation"
         ) else { return }
         panelModel.hideCompletedClaudeSessions()
@@ -439,7 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private func confirmClearCompletedGeminiSessions() {
         guard confirmClear(
             title: "清理已完成的 Gemini 会话？",
-            detail: "只从趁手的列表中隐藏，不会删除 Antigravity 里的会话记录；重新活跃后会自动恢复显示。",
+            detail: "隐藏趁手已读取的全部已完成会话，包括列表外的记录。保留运行中和等待中的会话，不删除 Antigravity 原始记录。",
             skipKey: "skipClearGeminiSessionsConfirmation"
         ) else { return }
         panelModel.hideCompletedGeminiSessions()
@@ -766,7 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         settingsMenu.cancelTracking()
         setPanelDisplayMode(PanelDisplayMode.allCases[sender.tag])
     }
-    @objc private func openResetCalendar() { NSWorkspace.shared.open(CodexResetFeed.calendarURL) }
+    @objc private func openResetCalendar() { openResetURL(CodexResetFeed.calendarURL) }
     @objc private func openNodeScores() { notchController.collapse(); panelController.close(); nodeScoreWindowController.show() }
     @objc private func startDisplaySleep() {
         notchController.collapse(); panelController.close()
@@ -1696,6 +1707,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func refreshTaskStatuses() {
+        let available = TaskStatusController.codexExecutableURL() != nil
+        if panelModel.canResumeTaskSessions != available { panelModel.canResumeTaskSessions = available }
         taskStatusController.check { [weak self] result in
             guard let self else {
                 return
@@ -1717,7 +1730,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
-    private func confirmClearCompletedTasks() {
+    private func confirmClearCompletedTasks(in mode: PanelDisplayMode) {
         switch panelModel.selectedQuotaProvider {
         case .claude:
             confirmClearCompletedClaudeSessions()
@@ -1729,12 +1742,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             break
         }
         guard confirmClear(
-            title: "清理已完成的任务？",
-            detail: "从列表中移除已完成项，保留运行中、状态未知和终端占用的任务。不会删除项目源码或工作区。",
-            skipKey: "skipClearCompletedTasksConfirmation"
+            title: mode == .menuBar ? "清理已完成的调度任务？" : "清理已完成的任务？",
+            detail: mode == .menuBar
+                ? "只归档已完成的调度任务，保留 Codex 会话。"
+                : "归档已完成的调度任务并隐藏已结束的 Codex 会话。保留运行中、状态未知和终端占用的任务。",
+            // The existing preference belongs to the original combined clear.
+            skipKey: mode == .menuBar ? "skipClearScheduledTasksConfirmation" : "skipClearCompletedTasksConfirmation"
         ) else { return }
         archiveCompletedTasks()
-        clearFinishedDesktopThreads()
+        if mode == .island { clearFinishedDesktopThreads() }
     }
 
     /// Clearing only removes finished items from the list, so the user may turn the prompt off.
@@ -1882,20 +1898,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     @objc private func openCurrentResetAnnouncement() {
-        guard let url = currentResetCalendar?.feed.upcomingAnnouncement()?.sourceURL else { return }
+        let url = panelModel.resetCalendar?.feed.upcomingAnnouncement(now: panelModel.now)?.sourceURL ?? CodexResetFeed.calendarURL
         settingsMenu.cancelTracking()
         panelController.close()
-        NSWorkspace.shared.open(url)
+        openResetURL(url)
     }
 
     private func resumeTaskSession(
         sessionUUID: String,
         copyOnly: Bool
     ) -> TaskResumeActionResult {
-        guard
-            UUID(uuidString: sessionUUID) != nil,
-            let executable = TaskStatusController.codexExecutableURL()
-        else {
+        guard UUID(uuidString: sessionUUID) != nil else { return .unavailable }
+        // The executable can disappear after the last status update.
+        guard let executable = TaskStatusController.codexExecutableURL() else {
+            panelModel.canResumeTaskSessions = false
+            showAlert(message: text.codexCLIUnavailable)
             return .unavailable
         }
         let command = "\(shellQuoted(executable.path)) resume \(shellQuoted(sessionUUID))"
@@ -1921,7 +1938,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func openCLIProcess(id: String, process: CodexCLIProcess) -> CodexCLIProcessOpenActionResult {
-        guard TaskStatusController.cliProcesses()[id] == process else { return .unavailable }
+        guard TaskStatusController.cliProcesses()[id] == process else {
+            refreshTaskStatuses()
+            showAlert(message: text.cliProcessEnded)
+            return .unavailable
+        }
         if let tty = process.tty, activateTerminalTab(tty) { return .opened }
         if activateOwningApplication(for: process) {
             showAlert(message: text.cliOwningAppOpened)
@@ -1987,6 +2008,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 withBundleIdentifier: "com.openai.codex"
             )
         else {
+            showAlert(message: text.codexThreadOpenFailedTitle)
             return .unavailable
         }
 
@@ -2127,14 +2149,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
+    lazy var presentAlert: (NSAlert) -> Void = { [weak self] alert in
+        self?.activateApp()
+        alert.runWithButtonHelp()
+    }
+
     private func showAlert(message: String, informativeText: String = "") {
-        activateApp()
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = message
         alert.informativeText = informativeText
         alert.addButton(withTitle: text.dismiss)
-        alert.runWithButtonHelp()
+        presentAlert(alert)
     }
 
     func menuWillOpen(_ menu: NSMenu) {

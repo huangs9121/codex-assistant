@@ -30,6 +30,7 @@ if [[ -n "${CODEX_QUOTA_SDK:-}" ]]; then
     SWIFT_FLAGS+=(--sdk "$CODEX_QUOTA_SDK")
 fi
 swift run "${SWIFT_FLAGS[@]}" CodexQuotaCoreTests
+swift test "${SWIFT_FLAGS[@]}"
 if [[ "${1:-}" == "--test-only" ]]; then
     exit 0
 fi

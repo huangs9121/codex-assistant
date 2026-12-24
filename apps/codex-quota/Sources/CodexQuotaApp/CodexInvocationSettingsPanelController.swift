@@ -13,6 +13,7 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
     private let onPermissionRefresh: () -> Void
     private var rules: [KeyMappingRule] = []
     private let table = NSTableView()
+    private lazy var remove = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
     private let rulesScrollView = NSScrollView()
     private let enabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
     private let permissionLabel = NSTextField(wrappingLabelWithString: "")
@@ -32,7 +33,7 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
     private let manualModifierKey = HelpPopUpButton()
     private var modifierButtons: [NSButton] = []
     private let modifiers: [(String, UInt64)] = [("⌃ Control", KeyboardShortcut.controlFlag), ("⌥ Option", KeyboardShortcut.optionFlag), ("⇧ Shift", KeyboardShortcut.shiftFlag), ("⌘ Command", KeyboardShortcut.commandFlag)]
-    private let gestureKeys: [UInt16] = [55, 54, 58, 61, 56, 60, 59, 62, 63]
+    private var gestureKeys: [Set<UInt16>] = []
     private var keyboardCodes: [UInt16] { (0...126).filter { ($0 == 63 || !KeyMappingShortcut.modifierKeyCodes.contains($0)) && !KeyboardShortcut.displayString(keyCode: $0, flags: 0).hasPrefix("Key ") } }
     private lazy var embeddedContentView = makeContentView()
 
@@ -79,7 +80,7 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         NotificationCenter.default.addObserver(self, selector: #selector(adjustRuleColumns),
                                                name: NSView.frameDidChangeNotification, object: scroll)
         let add = HelpButton(image: NSImage(systemSymbolName: "plus", accessibilityDescription: text.addKeyMapping) ?? NSImage(), target: self, action: #selector(addRule))
-        let remove = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
+        remove.isEnabled = false
         for button in [add, remove] { button.bezelStyle = .rounded }
         add.setAccessibilityLabel(text.addKeyMapping); remove.setAccessibilityLabel(text.removeKeyMapping)
         add.toolTip = text.addKeyMapping; remove.toolTip = text.removeKeyMapping
@@ -134,9 +135,9 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         // Reserve space for native cell insets and the scroll view; horizontal scrolling
         // remains available if a system scroller makes the visible area narrower.
         let extra = max(0, floor(visibleWidth - 524 - 4 * 17 - 20))
-        table.tableColumns[0].width = 180 + floor(extra * 0.25)
-        table.tableColumns[1].width = 180 + floor(extra * 0.25)
-        table.tableColumns[2].width = 120 + ceil(extra * 0.5)
+        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.source.rawValue))?.width = 180 + floor(extra * 0.25)
+        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.target.rawValue))?.width = 180 + floor(extra * 0.25)
+        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.note.rawValue))?.width = 120 + ceil(extra * 0.5)
     }
     func numberOfRows(in tableView: NSTableView) -> Int { rules.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -184,6 +185,10 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         table.selectRowIndexes(IndexSet(integer: rules.count - 1), byExtendingSelection: false)
         table.scrollRowToVisible(rules.count - 1)
     }
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        remove.isEnabled = rules.indices.contains(table.selectedRow)
+    }
+
     @objc private func removeRule() {
         let row = table.selectedRow
         guard rules.indices.contains(row) else { return }
@@ -341,7 +346,12 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
             ? "选择快捷键按键"
             : "Choose shortcut key"
         manualModifierKey.removeAllItems()
-        manualModifierKey.addItems(withTitles: gestureKeys.map { ModifierTapGesture(keyCodes: [$0], tapCount: 1).displayString(text: text) })
+        gestureKeys = [[55], [54], [58], [61], [56], [60], [59], [62], [63]]
+        // A migrated trigger may accept multiple physical keys (e.g. either Command).
+        if case let .modifierTap(keys, _) = rules[manualRow].trigger, keys.count > 1 {
+            gestureKeys.append(keys)
+        }
+        manualModifierKey.addItems(withTitles: gestureKeys.map { text.modifierGestureKeyName($0) })
         manualModifierKey.frame = manualKey.frame
         manualModifierKey.toolTip = text.language == .simplifiedChinese
             ? "选择触发手势的修饰键"
@@ -350,7 +360,7 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         if let code = shortcut?.keyCode, let index = keyboardCodes.firstIndex(of: code) { manualKey.selectItem(at: index) }
         if manualSource, case let .modifierTap(keys, count) = rules[manualRow].trigger {
             manualType.selectItem(at: count)
-            if let index = gestureKeys.firstIndex(where: { keys.contains($0) }) { manualModifierKey.selectItem(at: index) }
+            if let index = gestureKeys.firstIndex(of: keys) { manualModifierKey.selectItem(at: index) }
         } else { manualType.selectItem(at: 0) }
         modifierButtons = modifiers.enumerated().map { index, item in
             let button = HelpButton(checkboxWithTitle: item.0, target: nil, action: nil)
@@ -379,11 +389,11 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         let shortcut = KeyMappingShortcut(keyCode: code, flags: code == 63 ? 0 : flags)
         if manualSource {
             candidate.trigger = manualType.indexOfSelectedItem == 0 ? (shortcut.isFunctionKey ? .modifierTap(keyCodes: [63], tapCount: 1) : .shortcut(shortcut))
-                : .modifierTap(keyCodes: [gestureKeys[manualModifierKey.indexOfSelectedItem]], tapCount: manualType.indexOfSelectedItem)
+                : .modifierTap(keyCodes: gestureKeys[manualModifierKey.indexOfSelectedItem], tapCount: manualType.indexOfSelectedItem)
         } else { candidate.target = shortcut }
         let row = manualRow
         closeManual()
-        _ = commit(candidate, row: row)
+        if candidate != rules[row] { _ = commit(candidate, row: row) }
     }
     @objc private func closeManual() {
         guard let panel = manualPanel else { return }

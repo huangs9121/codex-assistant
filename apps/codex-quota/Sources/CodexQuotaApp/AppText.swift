@@ -207,6 +207,12 @@ struct AppText {
     var codexThreadOpenFailedTitle: String {
         choose("无法打开 Codex 聊天", "Could Not Open Codex Conversation")
     }
+    var codexCLIUnavailable: String {
+        choose("未找到 Codex 命令行程序，暂时无法恢复任务或复制命令。", "Codex CLI was not found. Resume and copy are unavailable.")
+    }
+    var cliProcessEnded: String {
+        choose("该终端会话已结束或已更换进程，请在刷新后重新选择。", "This terminal session ended or changed processes. Select it again after the list refreshes.")
+    }
     var resumeSessionHelp: String {
         choose(
             "点击在终端恢复会话，Option+点击复制命令",
@@ -268,14 +274,13 @@ struct AppText {
         )
     }
 
+    func modifierGestureKeyName(_ keyCodes: Set<UInt16>) -> String {
+        if keyCodes == [54, 55] { return choose("任意 ⌘", "Any ⌘") }
+        return keyCodes.sorted().map(modifierGestureKeyName).joined(separator: choose("、", " + "))
+    }
+
     func modifierTapGestureDisplay(keyCodes: Set<UInt16>, tapCount: Int) -> String {
-        let keyName: String
-        if keyCodes == Set([UInt16(54), 55]) {
-            keyName = choose("任意 ⌘", "Any ⌘")
-        } else {
-            let names = keyCodes.sorted().map(modifierGestureKeyName)
-            keyName = names.joined(separator: choose("、", " + "))
-        }
+        let keyName = modifierGestureKeyName(keyCodes)
         let tapName = tapCount == 1
             ? choose("单击", "Single Tap")
             : choose("双击", "Double Tap")

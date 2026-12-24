@@ -16,9 +16,9 @@ final class NodeScoreModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var writable = true
     private let file: URL
-    init() {
-        file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("CodexQuota/node-tests.json")
+    init(file: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CodexQuota/node-tests.json")) {
+        self.file = file
         if FileManager.default.fileExists(atPath: file.path) {
             do {
                 let decoded = try JSONDecoder().decode([NodeScore].self, from: Data(contentsOf: file))
@@ -77,9 +77,10 @@ final class NodeScoreModel: ObservableObject {
         } catch { status = "保存失败：\(error.localizedDescription)" }
     }
     func stop() { task?.cancel(); status = "正在停止…" }
+    var canStart: Bool { writable && !running && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     func start() {
+        guard canStart else { return }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !running, !label.isEmpty, writable else { return }
         running = true; progress = 0; current = NodeScore(name: label); status = "识别出口…"
         task = Task { [weak self] in await self?.probe() }
     }
@@ -216,7 +217,7 @@ final class NodeScoreWindowController {
     }
 }
 
-private struct NodeScoreView: View {
+struct NodeScoreView: View {
     @ObservedObject var model: NodeScoreModel
     @State private var details = false
     @State private var deletion: String?
@@ -226,7 +227,7 @@ private struct NodeScoreView: View {
             HStack(spacing:16) {
                 Text("节点名称")
                 TextField("输入节点名称",text:$model.name).textFieldStyle(.roundedBorder).frame(width:280).disabled(model.running)
-                Button { model.start() } label: { Label("开始测试",systemImage:"play.fill") }.buttonStyle(.borderedProminent).disabled(model.running || model.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty).buttonHelp("测试当前网络并追加本地记录")
+                Button { model.start() } label: { Label("开始测试",systemImage:"play.fill") }.buttonStyle(.borderedProminent).disabled(!model.canStart).buttonHelp("测试当前网络并追加本地记录")
                 Button { model.stop() } label: { Label("停止",systemImage:"stop.fill") }.disabled(!model.running).buttonHelp("停止测试并保留部分结果")
                 Spacer()
                 if model.running { ProgressView(value:model.progress).frame(width:130) }
@@ -260,7 +261,10 @@ private struct NodeScoreView: View {
                                         else { Text(record.date,format:.dateTime.month().day().hour().minute()) }
                                         Spacer()
                                         Text(record.version == 0 ? "旧记录" : number(record.total))
-                                    }.padding(12).background(record.id == model.result?.id ? Color.blue.opacity(0.23) : .clear)
+                                    }
+                                    .padding(12)
+                                    .background(record.id == model.result?.id ? Color.blue.opacity(0.23) : .clear)
+                                    .contentShape(Rectangle())
                                 }.buttonStyle(.plain).disabled(model.running).buttonHelp("查看这次测试的评分")
                                 Divider()
                             }
