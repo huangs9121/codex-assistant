@@ -135,9 +135,9 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         // Reserve space for native cell insets and the scroll view; horizontal scrolling
         // remains available if a system scroller makes the visible area narrower.
         let extra = max(0, floor(visibleWidth - 524 - 4 * 17 - 20))
-        table.tableColumns[0].width = 180 + floor(extra * 0.25)
-        table.tableColumns[1].width = 180 + floor(extra * 0.25)
-        table.tableColumns[2].width = 120 + ceil(extra * 0.5)
+        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.source.rawValue))?.width = 180 + floor(extra * 0.25)
+        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.target.rawValue))?.width = 180 + floor(extra * 0.25)
+        table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(Column.note.rawValue))?.width = 120 + ceil(extra * 0.5)
     }
     func numberOfRows(in tableView: NSTableView) -> Int { rules.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {

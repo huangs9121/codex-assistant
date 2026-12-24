@@ -71,9 +71,15 @@ struct ButtonActionTests {
         defer { editor.didHide(); window.orderOut(nil) }
         let table = try #require(descendants(NSTableView.self, in: view).first)
         try checkRemoveButton(in: view, table: table)
+        table.moveColumn(0, toColumn: 1)
+        func directionPopup(_ tag: Int) throws -> NSPopUpButton {
+            let index = table.column(withIdentifier: NSUserInterfaceItemIdentifier("gesture"))
+            try #require(index == 1)
+            let cell = try #require(table.view(atColumn: index, row: 0, makeIfNecessary: true))
+            return try #require(descendants(NSPopUpButton.self, in: cell).first { $0.tag == tag })
+        }
         func choose(_ tag: Int, title: String, enabled: Bool = true) throws {
-            let cell = try #require(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
-            let popup = try #require(descendants(NSPopUpButton.self, in: cell).first { $0.tag == tag })
+            let popup = try directionPopup(tag)
             let item = try #require(popup.item(withTitle: title))
             #expect(item.isEnabled == enabled)
             popup.selectItem(withTitle: title)
@@ -85,6 +91,11 @@ struct ButtonActionTests {
         #expect(MouseGestureController.loadRules(from: defaults).first?.gesture == [.down, .left])
         try choose(0, title: MouseGestureDirection.right.symbol)
         #expect(MouseGestureController.loadRules(from: defaults).first?.gesture == [.right, .left])
+        let second = try directionPopup(1)
+        #expect(second.item(withTitle: MouseGestureDirection.down.symbol)?.isEnabled == true)
+        #expect(second.item(withTitle: MouseGestureDirection.right.symbol)?.isEnabled == false)
+        try choose(1, title: MouseGestureDirection.right.symbol, enabled: false)
+        #expect(try directionPopup(1).titleOfSelectedItem == MouseGestureDirection.left.symbol)
         try choose(1, title: text.none)
         #expect(MouseGestureController.loadRules(from: defaults).first?.gesture == [.right])
     }
