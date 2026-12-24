@@ -206,21 +206,13 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
                     return snapshot
                 }
             }
-            if cached.snapshot == nil,
-               Self.firstLine(in: handle) == cached.metaLine {
-                cached.stamp = stamp
-                cached.modified = modified
-                cached.age = age
-                snapshotCache[url] = cached
-                return nil
-            }
         }
         guard let line = Self.firstLine(in: handle) else {
             snapshotCache.removeValue(forKey: url)
             return nil
         }
         guard Self.supportedSessionMeta(from: line) != nil else {
-            snapshotCache[url] = CachedSession(stamp: stamp, modified: modified, metaLine: line,
+            snapshotCache[url] = CachedSession(stamp: stamp, modified: modified, metaLine: nil,
                                                cursor: nil, snapshot: nil, age: age)
             return nil
         }
@@ -251,6 +243,8 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
                 .min(by: { $0.value.age < $1.value.age }) else { break }
             pendingBytes -= oldest.value.cursor?.pending.count ?? 0
             var entry = oldest.value
+            // Only incremental reads need the original header for comparison.
+            entry.metaLine = nil
             entry.cursor = nil
             snapshotCache[oldest.key] = entry
             cursorCount -= 1
@@ -671,7 +665,7 @@ public final class CodexDesktopSessionScanner: @unchecked Sendable {
     private struct CachedSession {
         var stamp: FileStamp
         var modified: Date
-        let metaLine: String?
+        var metaLine: String?
         var cursor: ActivityCursor?
         var snapshot: CodexDesktopThreadSnapshot?
         var age: UInt64

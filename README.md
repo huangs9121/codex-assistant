@@ -121,7 +121,7 @@ outputs/Codex Quota-arm64.zip
 outputs/Codex Quota-arm64.zip.sha256
 ```
 
-若系统选中了 Command Line Tools，脚本优先使用本机完整 Xcode 的 SwiftUI 工具链。可通过 `DEVELOPER_DIR` 或 `CODEX_QUOTA_SDK` 显式覆盖。单独运行核心测试可给脚本传入 `--test-only`。
+若系统选中了 Command Line Tools，脚本优先使用本机完整 Xcode 的 SwiftUI 工具链。可通过 `DEVELOPER_DIR` 或 `CODEX_QUOTA_SDK` 显式覆盖。仅运行核心和应用交互测试、跳过打包时，可给脚本传入 `--test-only`。
 
 构建脚本会运行核心和应用交互测试、验证 arm64 应用签名和 ZIP，并生成校验文件。可在 `outputs/` 内运行 `shasum -a 256 -c "Codex Quota-arm64.zip.sha256"` 核对安装包。
 

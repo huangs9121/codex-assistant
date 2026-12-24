@@ -36,8 +36,6 @@ final class TaskStatusController {
         }
     }
     private var invalidated = false
-    private var parentSnapshotsByID: [String: CodexDesktopThreadSnapshot] = [:]
-    private var missingParentSnapshotIDs = Set<String>()
 
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -127,32 +125,12 @@ final class TaskStatusController {
         _ snapshots: [CodexDesktopThreadSnapshot]
     ) -> [CodexDesktopThreadGroup] {
         restoreActiveThreads(snapshots)
-        let resolved = resolvingParentSnapshots(for: snapshots)
+        // All callers scan the entire history off the main thread. The tree indexes
+        // this full set and groups missing parents without additional disk reads.
         return CodexDesktopThreadTree.groups(
-            candidates: resolved,
+            candidates: snapshots,
             hiddenIDs: store.hiddenDesktopThreadIDs
         )
-    }
-
-    private func resolvingParentSnapshots(
-        for snapshots: [CodexDesktopThreadSnapshot]
-    ) -> [CodexDesktopThreadSnapshot] {
-        var result = CodexDesktopSessionScanner.deduplicatedSnapshots(snapshots)
-        var known = Set(result.map(\.id))
-        var pending = result.compactMap(\.parentThreadID)
-        while let parentID = pending.popLast() {
-            guard !known.contains(parentID) else { continue }
-            known.insert(parentID)
-            guard !missingParentSnapshotIDs.contains(parentID) else { continue }
-            guard let parent = parentSnapshotsByID[parentID] ?? desktopSessionScanner.snapshot(forID: parentID) else {
-                missingParentSnapshotIDs.insert(parentID)
-                continue
-            }
-            parentSnapshotsByID[parentID] = parent
-            result.append(parent)
-            if let grandparentID = parent.parentThreadID { pending.append(grandparentID) }
-        }
-        return result
     }
 
     func clearEndedDesktopThreads(
@@ -164,8 +142,10 @@ final class TaskStatusController {
             return
         }
         isChecking = true
+        let parsers = parsers
         let desktopSessionScanner = desktopSessionScanner
         queue.async { [weak self] in
+            let tasks = TaskStatusSnapshotMerger.merge(parsers.map { $0.snapshots() })
             let ownership = Self.sessionOwnership()
             let snapshots = desktopSessionScanner.candidateSnapshots(since: .distantPast).map {
                 $0.reconcilingOwner(isOwned: ownership.owned.contains($0.id))
@@ -177,19 +157,13 @@ final class TaskStatusController {
                 }
                 restoreActiveThreads(snapshots)
                 let hiddenIDs = CodexDesktopThreadTree.clearableThreadIDs(
-                    in: resolvingParentSnapshots(for: snapshots),
+                    in: snapshots,
                     hiddenIDs: store.hiddenDesktopThreadIDs
                 )
                 store.hiddenDesktopThreadIDs = store.hiddenDesktopThreadIDs.union(hiddenIDs)
                 isChecking = false
-                let tasks = TaskStatusSnapshotMerger.merge(
-                    parsers.map { $0.snapshots() }
-                )
-                let detection = TaskCompletionDetector.evaluate(
-                    tasks,
-                    state: store.notificationState
-                )
-                store.notificationState = detection.state
+                // Only the normal poll dispatches scheduler notifications.
+                // A session-only clear must leave its notification state untouched.
                 completion(
                     Result(
                         tasks: tasks,
@@ -205,7 +179,7 @@ final class TaskStatusController {
                         hasCompletedTasks: tasks.contains {
                             $0.status.isClearable
                         },
-                        completedTasks: detection.completedTasks
+                        completedTasks: []
                     )
                 )
             }

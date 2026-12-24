@@ -1746,7 +1746,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             detail: mode == .menuBar
                 ? "只归档已完成的调度任务，保留 Codex 会话。"
                 : "归档已完成的调度任务并隐藏已结束的 Codex 会话。保留运行中、状态未知和终端占用的任务。",
-            skipKey: "skipClearCompletedTasksConfirmation"
+            // The existing preference belongs to the original combined clear.
+            skipKey: mode == .menuBar ? "skipClearScheduledTasksConfirmation" : "skipClearCompletedTasksConfirmation"
         ) else { return }
         archiveCompletedTasks()
         if mode == .island { clearFinishedDesktopThreads() }

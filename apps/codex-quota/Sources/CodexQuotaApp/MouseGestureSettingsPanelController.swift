@@ -588,6 +588,13 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         second.insertItem(withTitle: text.none, at: 0)
         first.selectItem(withTitle: rules[row].gesture.first?.symbol ?? MouseGestureDirection.down.symbol)
         second.selectItem(withTitle: rules[row].gesture.dropFirst().first?.symbol ?? text.none)
+        // The recognizer folds consecutive movements in the same direction.
+        first.autoenablesItems = false
+        second.autoenablesItems = false
+        if let next = rules[row].gesture.dropFirst().first {
+            first.item(withTitle: next.symbol)?.isEnabled = false
+        }
+        second.item(withTitle: (rules[row].gesture.first ?? .down).symbol)?.isEnabled = false
         first.tag = row * 2
         second.tag = row * 2 + 1
         first.toolTip = text.language == .simplifiedChinese
@@ -611,6 +618,11 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         guard rules.indices.contains(row) else { return }
         let segment = sender.tag % 2
         let selected = sender.titleOfSelectedItem.flatMap { title in MouseGestureDirection.allCases.first { $0.symbol == title } }
+        let other = segment == 0 ? rules[row].gesture.dropFirst().first : (rules[row].gesture.first ?? .down)
+        if let selected, selected == other {
+            tableView.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
+            return
+        }
         if segment == 0 {
             guard let selected else { return }
             rules[row].gesture = [selected] + rules[row].gesture.dropFirst()

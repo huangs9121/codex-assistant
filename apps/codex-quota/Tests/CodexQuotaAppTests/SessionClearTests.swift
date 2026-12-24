@@ -88,8 +88,17 @@ private func checkClearScope(_ entry: ClearEntry) async throws {
     let scheduled = scheduler.appendingPathComponent("20260818-110736-events.jsonl")
     try "EXIT_CODE=0\n".write(to: scheduled, atomically: true, encoding: .utf8)
 
+    let taskID = "00000000-0000-4000-8000-000000000009"
+    if entry == .sessions {
+        try "2026-08-18 11:07:36 \(taskID) sync sample.md\n"
+            .write(to: scheduler.appendingPathComponent("sessions.log"), atomically: true, encoding: .utf8)
+    }
+
     // A miswired global clear must fail the scheduler assertion instead of blocking on its alert.
-    UserDefaults.standard.register(defaults: ["skipClearCompletedTasksConfirmation": true])
+    UserDefaults.standard.register(defaults: [
+        "skipClearCompletedTasksConfirmation": true,
+        "skipClearScheduledTasksConfirmation": true
+    ])
     let model = StatusPanelModel(defaults: defaults)
     let tasks = TaskStatusController(
         environment: ["CODEX_QUOTA_TASKS_DIR": scheduler.path], homeDirectory: home, defaults: defaults
@@ -104,6 +113,14 @@ private func checkClearScope(_ entry: ClearEntry) async throws {
                  hasCompletedTasks: result.hasCompletedTasks)
     try #require(model.hasCompletedTasks && model.canClearCompletedSessions)
     try #require(Set(model.desktopThreadGroups.map(\.id)) == ["finished", "unknown"])
+
+    if entry == .sessions {
+        // Model a scheduler job that completed between the last poll and the eraser click.
+        try #require(result.tasks.first?.sessionUUID == taskID)
+        TaskStatusStore(defaults: defaults).notificationState = TaskNotificationState(
+            lastScannedAt: Date(), unfinishedSessionUUIDs: [taskID], notifiedSessionUUIDs: []
+        )
+    }
 
     let host = delegate.panelController.hostingController
     if entry == .island {
@@ -120,6 +137,8 @@ private func checkClearScope(_ entry: ClearEntry) async throws {
            (entry != .sessions && model.hasCompletedTasks)) && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(20))
     }
+    try #require(model.canClearCompletedSessions == (entry == .scheduled))
+    try #require(model.hasCompletedTasks == (entry == .sessions))
     // A miswired clear can queue a second scan after the first visible update.
     // Wait for a fresh accepted scan so an early check cannot miss that second mutation.
     var refreshed: TaskStatusController.Result?
@@ -137,6 +156,7 @@ private func checkClearScope(_ entry: ClearEntry) async throws {
     #expect(model.desktopThreadGroups.contains { $0.id == "unknown" })
     #expect(try String(contentsOf: completed, encoding: .utf8) == content)
     if entry == .sessions {
+        #expect(final.completedTasks.compactMap(\.sessionUUID) == [taskID])
         #expect(try String(contentsOf: scheduled, encoding: .utf8) == "EXIT_CODE=0\n")
     } else {
         #expect(!FileManager.default.fileExists(atPath: scheduled.path))

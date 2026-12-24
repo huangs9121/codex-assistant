@@ -168,8 +168,8 @@ final class NotchPreview {
             ),
             status: ""
         )
-        model.updateStatusBarProviders(triple ? [.codex, .gemini, .claude] : [.codex, .gemini])
         model.selectQuotaProvider(.codex)
+        model.updateStatusBarProviders(triple ? [.codex, .gemini, .claude] : [.codex, .gemini])
     }
 
     func show() { controller.setEnabled(true, expand: true); controller.keepPreviewVisible(); model.tick(at: date) }

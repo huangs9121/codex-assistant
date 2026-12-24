@@ -26,6 +26,11 @@ struct ButtonActionTests {
 
     init() { _ = NSApplication.shared }
 
+    @Test func multiPanelPreviewsKeepTheirProviders() {
+        #expect(NotchPreview(state: "multi-panel").model.statusBarProviders == [.codex, .gemini])
+        #expect(NotchPreview(state: "triple-panel").model.statusBarProviders == [.codex, .gemini, .claude])
+    }
+
     @Test func saveUnchangedSourcePreservesBothCommandKeys() throws {
         let suite = "CodexQuota.KeyEditor.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -66,12 +71,18 @@ struct ButtonActionTests {
         defer { editor.didHide(); window.orderOut(nil) }
         let table = try #require(descendants(NSTableView.self, in: view).first)
         try checkRemoveButton(in: view, table: table)
-        func choose(_ tag: Int, title: String) throws {
+        func choose(_ tag: Int, title: String, enabled: Bool = true) throws {
             let cell = try #require(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
             let popup = try #require(descendants(NSPopUpButton.self, in: cell).first { $0.tag == tag })
+            let item = try #require(popup.item(withTitle: title))
+            #expect(item.isEnabled == enabled)
             popup.selectItem(withTitle: title)
             try #require(popup.sendAction(popup.action, to: popup.target))
         }
+        try choose(0, title: MouseGestureDirection.left.symbol, enabled: false)
+        #expect(MouseGestureController.loadRules(from: defaults).first?.gesture == [.down, .left])
+        try choose(1, title: MouseGestureDirection.down.symbol, enabled: false)
+        #expect(MouseGestureController.loadRules(from: defaults).first?.gesture == [.down, .left])
         try choose(0, title: MouseGestureDirection.right.symbol)
         #expect(MouseGestureController.loadRules(from: defaults).first?.gesture == [.right, .left])
         try choose(1, title: text.none)
