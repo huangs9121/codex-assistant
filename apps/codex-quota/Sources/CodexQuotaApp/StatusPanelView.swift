@@ -3,6 +3,25 @@ import CodexQuotaCore
 import CodexQuotaUI
 import SwiftUI
 
+// Reuse one short-time formatter across visible rows. The time zone can
+// change while the app stays running, even when the UI language stays fixed.
+@MainActor
+private enum PanelTimeFormat {
+    static var cached: (language: AppLanguage, zone: TimeZone, formatter: DateFormatter)?
+
+    static func short(_ language: AppLanguage) -> DateFormatter {
+        let zone = TimeZone.current
+        if let cached, cached.language == language, cached.zone == zone { return cached.formatter }
+        let formatter = DateFormatter()
+        formatter.locale = language.locale
+        formatter.timeZone = zone
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        cached = (language, zone, formatter)
+        return formatter
+    }
+}
+
 struct StatusPanelView: View {
     @ObservedObject var model: StatusPanelModel
     @FocusState private var isClearFinishedThreadsFocused: Bool
@@ -1040,10 +1059,7 @@ private struct ClaudeSessionRow: View {
         case .waiting: cn ? "等待你" : "Needs you"
         case .completed: cn ? "已完成" : "Completed"
         }
-        let formatter = DateFormatter()
-        formatter.locale = text.language.locale
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
+        let formatter = PanelTimeFormat.short(text.language)
         return [status, text.codexClientLastActive(formatter.string(from: session.lastActiveAt)), session.folderName]
             .compactMap { $0 }.joined(separator: " · ")
     }
@@ -1109,10 +1125,7 @@ private struct GeminiSessionRow: View {
         case .waiting: cn ? "等待你" : "Needs you"
         case .completed: cn ? "已完成" : "Completed"
         }
-        let formatter = DateFormatter()
-        formatter.locale = text.language.locale
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
+        let formatter = PanelTimeFormat.short(text.language)
         return [status, text.codexClientLastActive(formatter.string(from: session.lastActiveAt)), session.folderName]
             .compactMap { $0 }.joined(separator: " · ")
     }
@@ -1436,10 +1449,7 @@ private struct CodexDesktopThreadSummary: View {
         if thread.isRunning {
             base = text.codexClientRunning(TaskStatusPresentationFormatter.durationString(max(0, now.timeIntervalSince(thread.startedAt)), language: text.language))
         } else {
-            let formatter = DateFormatter()
-            formatter.locale = text.language.locale
-            formatter.timeStyle = .short
-            formatter.dateStyle = .none
+            let formatter = PanelTimeFormat.short(text.language)
             base = text.codexClientLastActive(formatter.string(from: thread.lastActiveAt))
         }
         let origin = thread.createdByCLI ? text.createdByCLI : text.createdByDesktop
@@ -1588,10 +1598,7 @@ private struct CodexDesktopThreadRow: View {
                 )
             )
         }
-        let formatter = DateFormatter()
-        formatter.locale = text.language.locale
-        formatter.timeStyle = .short
-        formatter.dateStyle = .none
+        let formatter = PanelTimeFormat.short(text.language)
         return text.codexClientLastActive(
             formatter.string(from: thread.lastActiveAt)
         )

@@ -48,7 +48,6 @@ final class CodexRateLimitController {
     private var serverID: UUID?
     private var inputHandle: FileHandle?
     private var outputHandle: FileHandle?
-    private var errorHandle: FileHandle?
     private var outputBuffer = Data()
     private var initialized = false
     private var nextRequestID = 2
@@ -135,12 +134,11 @@ final class CodexRateLimitController {
         let process = Process()
         let inputPipe = Pipe()
         let outputPipe = Pipe()
-        let errorPipe = Pipe()
         process.executableURL = executable
         process.arguments = ["app-server", "--listen", "stdio://"]
         process.standardInput = inputPipe
         process.standardOutput = outputPipe
-        process.standardError = errorPipe
+        process.standardError = FileHandle.nullDevice
 
         let outputHandle = outputPipe.fileHandleForReading
         outputHandle.readabilityHandler = { [weak self] handle in
@@ -149,10 +147,6 @@ final class CodexRateLimitController {
                 guard let self, self.serverID == serverID else { return }
                 consume(data, from: serverID)
             }
-        }
-        let errorHandle = errorPipe.fileHandleForReading
-        errorHandle.readabilityHandler = { handle in
-            _ = handle.availableData
         }
         process.terminationHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -166,7 +160,6 @@ final class CodexRateLimitController {
             try process.run()
         } catch {
             outputHandle.readabilityHandler = nil
-            errorHandle.readabilityHandler = nil
             return .launchFailed
         }
 
@@ -174,7 +167,6 @@ final class CodexRateLimitController {
         self.serverID = serverID
         inputHandle = inputPipe.fileHandleForWriting
         self.outputHandle = outputHandle
-        self.errorHandle = errorHandle
         outputBuffer.removeAll(keepingCapacity: true)
         initialized = false
         return nil
@@ -322,9 +314,7 @@ final class CodexRateLimitController {
         serverID = nil
         initialized = false
         outputHandle?.readabilityHandler = nil
-        errorHandle?.readabilityHandler = nil
         outputHandle = nil
-        errorHandle = nil
         try? inputHandle?.close()
         inputHandle = nil
         outputBuffer.removeAll(keepingCapacity: true)

@@ -25,7 +25,7 @@ final class OnboardingWindowController: NSObject, ObservableObject, NSWindowDele
         }
     }
 
-    struct FeatureState {
+    struct FeatureState: Equatable {
         var enabled: Bool
         var running: Bool
 
@@ -35,7 +35,7 @@ final class OnboardingWindowController: NSObject, ObservableObject, NSWindowDele
         }
     }
 
-    struct Snapshot {
+    struct Snapshot: Equatable {
         var accessibilityTrusted: Bool
         var inputMonitoringTrusted: Bool
         var scrollReversal: FeatureState
@@ -131,15 +131,17 @@ final class OnboardingWindowController: NSObject, ObservableObject, NSWindowDele
         let window = makeWindowIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        startRefreshing()
+        updateRefreshTimer()
     }
 
     func refresh() {
-        currentSnapshot = snapshotProvider()
-        triedFeatures = triedFeatures.filter { feature in
-            let state = currentSnapshot.state(for: feature)
-            return state.enabled && state.running && currentSnapshot.hasPermission(for: feature)
+        let next = snapshotProvider()
+        if next != currentSnapshot { currentSnapshot = next }
+        let valid = triedFeatures.filter { feature in
+            let state = next.state(for: feature)
+            return state.enabled && state.running && next.hasPermission(for: feature)
         }
+        if valid != triedFeatures { triedFeatures = valid }
     }
 
     /// Call when the shared Settings window closes. Ordinary settings use leaves this inert.
@@ -183,11 +185,20 @@ final class OnboardingWindowController: NSObject, ObservableObject, NSWindowDele
         return window
     }
 
-    private func startRefreshing() {
-        guard refreshTimer == nil else { return }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refresh() }
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateRefreshTimer() }
+
+    private func updateRefreshTimer() {
+        guard let window, window.isVisible, window.occlusionState.contains(.visible) else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
+            return
         }
+        guard refreshTimer == nil else { return }
+        refresh()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        refreshTimer?.tolerance = 0.15
     }
 
     fileprivate func setEnabled(_ feature: Feature, to enabled: Bool) {

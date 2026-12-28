@@ -74,9 +74,17 @@ final class TaskSleepController {
             state = .pending
             lastError = nil
             onChange?()
-            if enabled && !isInstalled {
-                try await installHelper()
-                try await waitForInstalledService()
+            if enabled {
+                let bundled = Bundle.main.bundleURL
+                    .appendingPathComponent("Contents/Library/LaunchServices/CodexQuotaSleepHelper")
+                    .standardizedFileURL
+                try await Self.ensureCurrentHelper(
+                    bundled: bundled, installed: URL(fileURLWithPath: Paths.helper), serviceReady: isInstalled
+                ) {
+                    guard isCurrent(generation) else { throw CancellationError() }
+                    try await installHelper(bundled)
+                    try await waitForInstalledService()
+                }
             }
             guard isCurrent(generation) else { return }
             renewalTimer?.invalidate()
@@ -122,6 +130,8 @@ final class TaskSleepController {
         } catch {
             guard isCurrent(generation) else { return }
             lastError = ControllerError.leaseWriteFailed
+            renewalTimer?.invalidate()
+            renewalTimer = nil
             removeLease()
             defaults.set(false, forKey: Self.enabledDefaultsKey)
             state = .failed
@@ -136,6 +146,7 @@ final class TaskSleepController {
                 await self?.renewLease()
             }
         }
+        timer.tolerance = 1
         RunLoop.main.add(timer, forMode: .common)
         renewalTimer = timer
     }
@@ -305,13 +316,26 @@ final class TaskSleepController {
         try? fileManager.removeItem(at: leaseURL)
     }
 
-    private func installHelper() async throws {
-        let bundledHelper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Library/LaunchServices/CodexQuotaSleepHelper")
-            .standardizedFileURL
-        guard FileManager.default.isExecutableFile(atPath: bundledHelper.path) else {
+    // Compare once on explicit enable and once after a replacement. Keep file reads
+    // out of the status poll, service readiness loop and lease renewal timer.
+    static func ensureCurrentHelper(
+        bundled: URL, installed: URL, serviceReady: Bool,
+        installAndWait: () async throws -> Void
+    ) async throws {
+        guard FileManager.default.isExecutableFile(atPath: bundled.path) else {
             throw ControllerError.bundledHelperMissing
         }
+        func matches() async -> Bool {
+            await Task.detached(priority: .userInitiated) {
+                FileManager.default.contentsEqual(atPath: bundled.path, andPath: installed.path)
+            }.value
+        }
+        if serviceReady, await matches() { return }
+        try await installAndWait()
+        guard await matches() else { throw ControllerError.authorizationFailed }
+    }
+
+    private func installHelper(_ bundledHelper: URL) async throws {
         let source = """
         on run argv
             do shell script (quoted form of item 1 of argv & " --install " & quoted form of item 2 of argv) with administrator privileges

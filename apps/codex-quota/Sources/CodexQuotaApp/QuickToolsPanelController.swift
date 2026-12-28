@@ -1,6 +1,7 @@
 import AppKit
 import CodexQuotaCore
 import CodexQuotaUI
+import ImageIO
 import SwiftUI
 
 private final class FlippedSettingsView: NSView {
@@ -29,15 +30,14 @@ private struct SettingsSidebar: View {
     @ObservedObject var selection: SettingsSidebarSelection
     @FocusState private var isPageListFocused: Bool
 
-    private var appIcon: NSImage {
-        Bundle.main.url(forResource: "chenshou-icon", withExtension: "png")
-            .flatMap(NSImage.init(contentsOf:)) ?? NSImage()
-    }
+    private static let appIcon = QuickToolsPanelController.sidebarIcon(
+        at: Bundle.main.url(forResource: "chenshou-icon", withExtension: "png")
+    )
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 9) {
-                Image(nsImage: appIcon).resizable().frame(width: 32, height: 32)
+                Image(nsImage: Self.appIcon).resizable().frame(width: 32, height: 32)
                 Text("趁手").font(.system(size: 16, weight: .semibold))
                 Spacer(minLength: 8)
                 Button(action: selection.hideSidebar) {
@@ -89,6 +89,15 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     enum Page: Int, CaseIterable {
         case general, scrollReversal, rightClickGesture, globalShortcut
         case sleep, quota, appearance, about
+
+        // Editor permission labels share the visible settings refresh.
+        // Sleep state changes and appearance changes update via callbacks.
+        var needsPeriodicRefresh: Bool {
+            switch self {
+            case .general, .quota, .scrollReversal, .rightClickGesture, .globalShortcut: true
+            case .sleep, .appearance, .about: false
+            }
+        }
 
         var title: String {
             switch self {
@@ -173,12 +182,42 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     private let defaults: UserDefaults
     private let text: AppText
     private let mouseScrollReversalController: MouseScrollReversalController
-    private let codexInvocationSettingsController: CodexInvocationSettingsPanelController
-    private let mouseGestureSettingsController: MouseGestureSettingsPanelController
+    private let codexInvocationSettingsController: () -> CodexInvocationSettingsPanelController
+    private let mouseGestureSettingsController: () -> MouseGestureSettingsPanelController
+    private var activeKeyEditor: CodexInvocationSettingsPanelController?
+    private var activeGestureEditor: MouseGestureSettingsPanelController?
+    private var activeRuleTable: NSTableView? { activeKeyEditor?.table ?? activeGestureEditor?.tableView }
+    private var tablePositions: [Page: RuleTablePosition] = [:]
     private let onScrollReversalEnabledChanged: (Bool) -> Void
-    private var stateProvider: () -> SettingsState = { SettingsState() }
+    private var stateProvider: (Page) -> SettingsState = { _ in SettingsState() }
+    var onRefreshDemandChange: (() -> Void)?
     private var actions = SettingsActions()
     private var renderedState: SettingsState?
+    // Preserve the user's place in each editor without retaining its views or rules.
+    @MainActor private struct RuleTablePosition {
+        let columns: [NSUserInterfaceItemIdentifier]
+        let origin: NSPoint
+
+        init(_ table: NSTableView) {
+            columns = table.tableColumns.map(\.identifier)
+            origin = table.enclosingScrollView?.contentView.bounds.origin ?? .zero
+        }
+
+        func restore(in table: NSTableView) {
+            for (index, id) in columns.prefix(table.numberOfColumns).enumerated() {
+                let current = table.column(withIdentifier: id)
+                if current >= 0, current != index { table.moveColumn(current, toColumn: index) }
+            }
+            guard let scroll = table.enclosingScrollView, scroll.contentView.bounds.origin != origin else { return }
+            // A different window size or shorter rules list may reduce the scrollable range.
+            table.window?.contentView?.layoutSubtreeIfNeeded()
+            let clip = scroll.contentView
+            let target = NSRect(origin: origin, size: clip.bounds.size)
+            clip.scroll(to: clip.constrainBoundsRect(target).origin)
+            scroll.reflectScrolledClipView(clip)
+        }
+    }
+
     private struct ScrollRuntimeState: Equatable {
         let enabled: Bool
         let trusted: Bool
@@ -186,28 +225,29 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     }
     private var renderedScrollState: ScrollRuntimeState?
 
-    private let sidebar = NSView()
-    private let sidebarSelection = SettingsSidebarSelection()
-    private let sidebarDivider = NSBox()
-    private let rightPane = NSView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let revealSidebarButton = HelpButton(image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "展开侧栏") ?? NSImage(), target: nil, action: nil)
-    private let contentContainer = NSView()
-    private let scrollReversalEnabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
+    private lazy var sidebar = NSView()
+    private lazy var sidebarSelection = SettingsSidebarSelection()
+    private lazy var sidebarDivider = NSBox()
+    private lazy var rightPane = NSView()
+    private lazy var titleLabel = NSTextField(labelWithString: "")
+    private lazy var revealSidebarButton = HelpButton(image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "展开侧栏") ?? NSImage(), target: nil, action: nil)
+    private lazy var contentContainer = NSView()
+    private weak var scrollReversalEnabledButton: NSButton?
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var expandedTitleConstraint: NSLayoutConstraint?
     private var collapsedTitleConstraint: NSLayoutConstraint?
     private var activePage: Page?
-    private var activeContentView: NSView?
-    private var activeScrollView: NSScrollView?
+    private(set) weak var sidebarHost: NSView?
+    private(set) var activeContentView: NSView?
+    private(set) var activeScrollView: NSScrollView?
     private lazy var panel = makePanel()
 
     init(
         defaults: UserDefaults = .standard,
         text: AppText,
         mouseScrollReversalController: MouseScrollReversalController,
-        codexInvocationSettingsController: CodexInvocationSettingsPanelController,
-        mouseGestureSettingsController: MouseGestureSettingsPanelController,
+        codexInvocationSettingsController: @escaping () -> CodexInvocationSettingsPanelController,
+        mouseGestureSettingsController: @escaping () -> MouseGestureSettingsPanelController,
         onScrollReversalEnabledChanged: @escaping (Bool) -> Void
     ) {
         self.defaults = defaults
@@ -217,33 +257,34 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         self.mouseGestureSettingsController = mouseGestureSettingsController
         self.onScrollReversalEnabledChanged = onScrollReversalEnabledChanged
         super.init()
-        sidebarSelection.pageID = (Page(rawValue: defaults.integer(forKey: Self.settingsSelectedPageDefaultsKey)) ?? .general).rawValue
     }
 
     func configureSettings(
-        stateProvider: @escaping () -> SettingsState,
+        stateProvider: @escaping (Page) -> SettingsState,
         actions: SettingsActions
     ) {
         self.stateProvider = stateProvider
         self.actions = actions
         renderedState = nil
-        if panel.isVisible { refreshActivePage() }
+        refreshSettings()
     }
 
     var isQuotaPageVisible: Bool {
         activePage == .quota && panel.isVisible && !panel.isMiniaturized
     }
 
+    var needsPeriodicRefresh: Bool {
+        activePage?.needsPeriodicRefresh == true && panel.isVisible && !panel.isMiniaturized
+            && panel.occlusionState.contains(.visible)
+    }
+
     func refreshSettings() {
-        if panel.isVisible { refreshActivePage() }
+        // A background settings sync must not materialize the lazy window.
+        if activePage != nil && panel.isVisible { refreshActivePage() }
     }
 
     func show() {
-        let panel = self.panel
-        let page = Page(rawValue: defaults.integer(forKey: Self.settingsSelectedPageDefaultsKey)) ?? .general
-        select(page: page, persistSelection: false)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        present(prepare())
     }
 
     // 0/1/2 remain the original scroll/mapping/gesture entry points.
@@ -256,27 +297,46 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         case 2: page = .rightClickGesture
         default: page = .general
         }
-        _ = panel
-        select(page: page, persistSelection: true)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        show(page: page)
     }
 
     func show(page: Page) {
-        _ = panel
-        select(page: page, persistSelection: true)
+        present(prepare(page: page))
+    }
+
+    func prepare(page: Page? = nil) -> NSWindow {
+        let window = panel
+        let selection = page ?? Page(rawValue: defaults.integer(forKey: Self.settingsSelectedPageDefaultsKey)) ?? .general
+        if sidebarHost == nil {
+            sidebarSelection.pageID = selection.rawValue
+            buildSidebar()
+        }
+        select(page: selection, persistSelection: page != nil)
+        return window
+    }
+
+    private func present(_ panel: NSWindow) {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
+        onRefreshDemandChange?()
     }
 
     func windowWillClose(_ notification: Notification) {
+        // Keep window geometry and the sidebar's collapsed state across presentations.
         deactivateActivePage()
+        sidebarHost?.removeFromSuperview()
+        sidebarHost = nil
+        onRefreshDemandChange?()
         actions.onClose()
     }
 
+    func windowDidChangeOcclusionState(_ notification: Notification) { onRefreshDemandChange?() }
+    func windowDidMiniaturize(_ notification: Notification) { onRefreshDemandChange?() }
+    func windowDidDeminiaturize(_ notification: Notification) { onRefreshDemandChange?() }
+
     func windowDidResignKey(_ notification: Notification) {
-        codexInvocationSettingsController.hostWindowDidResignKey()
-        mouseGestureSettingsController.hostWindowDidResignKey()
+        activeKeyEditor?.hostWindowDidResignKey()
+        activeGestureEditor?.hostWindowDidResignKey()
     }
 
     private func makePanel() -> NSWindow {
@@ -335,7 +395,6 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
             sidebarDivider.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             sidebarDivider.widthAnchor.constraint(equalToConstant: 1)
         ])
-        buildSidebar()
         titleLabel.font = .systemFont(ofSize: 22, weight: .bold)
         titleLabel.textColor = .labelColor
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -367,16 +426,36 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         return window
     }
 
+    static func sidebarIcon(at url: URL?) -> NSImage {
+        guard let url else { return NSImage() }
+        // A 32pt icon needs at most 96 pixels at 3x. Avoid decoding the full app icon.
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 96,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else {
+            return NSImage(contentsOf: url) ?? NSImage()
+        }
+        let bitmap = NSBitmapImageRep(cgImage: thumbnail)
+        bitmap.size = NSSize(width: 32, height: 32)
+        let icon = NSImage(size: bitmap.size)
+        icon.addRepresentation(bitmap)
+        return icon
+    }
+
     private func buildSidebar() {
         sidebarSelection.selectPage = { [weak self] id in
-            guard let page = Page(rawValue: id) else { return }
-            self?.select(page: page, persistSelection: true)
+            guard let self, self.activePage != nil, let page = Page(rawValue: id) else { return }
+            self.select(page: page, persistSelection: true)
         }
         sidebarSelection.hideSidebar = { [weak self] in self?.toggleSidebar() }
         sidebarSelection.quit = { [weak self] in self?.actions.quit() }
         let host = NSHostingView(rootView: SettingsSidebar(selection: sidebarSelection))
         host.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(host)
+        sidebarHost = host
         NSLayoutConstraint.activate([
             host.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor),
             host.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
@@ -405,15 +484,18 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         if sidebarSelection.pageID != page.rawValue { sidebarSelection.pageID = page.rawValue }
         if activePage == page { refreshActivePage(); return }
         deactivateActivePage()
-        activeContentView?.removeFromSuperview()
-        activeScrollView?.removeFromSuperview()
-        activeScrollView = nil
         let view: NSView
         switch page {
         case .scrollReversal: view = makeScrollReversalContentView()
-        case .globalShortcut: view = codexInvocationSettingsController.contentView
-        case .rightClickGesture: view = mouseGestureSettingsController.contentView
-        default: view = makeSettingsPage(page)
+        case .globalShortcut:
+            let editor = codexInvocationSettingsController()
+            activeKeyEditor = editor
+            view = editor.contentView
+        case .rightClickGesture:
+            let editor = mouseGestureSettingsController()
+            activeGestureEditor = editor
+            view = editor.contentView
+        default: view = makeSettingsPage(page, state: stateProvider(page))
         }
         view.translatesAutoresizingMaskIntoConstraints = false
         if [.globalShortcut, .rightClickGesture].contains(page) {
@@ -445,9 +527,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         }
         activePage = page
         activeContentView = view
-        if page == .globalShortcut { codexInvocationSettingsController.didBecomeVisible() }
-        if page == .rightClickGesture { mouseGestureSettingsController.didBecomeVisible() }
-        refreshActivePage()
+        activeKeyEditor?.didBecomeVisible()
+        activeGestureEditor?.didBecomeVisible()
+        if let table = activeRuleTable { tablePositions[page]?.restore(in: table) }
+        if panel.isVisible { onRefreshDemandChange?() }
     }
 
     private func refreshActivePage() {
@@ -455,14 +538,15 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         case .scrollReversal:
             refreshScrollReversalConfiguration()
             if scrollRuntimeState() != renderedScrollState { replaceScrollPage() }
-        case .globalShortcut, .rightClickGesture:
-            // A periodic state refresh must not reload a rule currently being edited.
-            break
+        // A periodic state refresh must not reload a rule currently being edited.
+        case .globalShortcut: activeKeyEditor?.updatePermissionLabel()
+        case .rightClickGesture: activeGestureEditor?.refreshPermissionStatus()
         case .general, .sleep, .quota, .appearance, .about:
             guard let page = activePage else { return }
-            guard stateProvider() != renderedState else { return }
+            let state = stateProvider(page)
+            guard state != renderedState else { return }
             activeContentView?.removeFromSuperview()
-            activeContentView = makeSettingsPage(page)
+            activeContentView = makeSettingsPage(page, state: state)
             if let scroll = activeScrollView {
                 let view = activeContentView!
                 view.translatesAutoresizingMaskIntoConstraints = false
@@ -474,22 +558,35 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     }
 
     private func deactivateActivePage() {
-        switch activePage {
-        case .globalShortcut: codexInvocationSettingsController.didHide()
-        case .rightClickGesture: mouseGestureSettingsController.didHide()
-        default: break
+        if let page = activePage, let table = activeRuleTable {
+            tablePositions[page] = RuleTablePosition(table)
         }
+        activeKeyEditor?.didHide()
+        activeGestureEditor?.didHide()
         activePage = nil
+        activeScrollView?.documentView = nil
+        activeContentView?.removeFromSuperview()
+        activeScrollView?.removeFromSuperview()
+        activeContentView = nil
+        activeScrollView = nil
+        // Removing the view can finish a field edit. Its delegate must still be alive.
+        activeKeyEditor = nil
+        activeGestureEditor = nil
+        scrollReversalEnabledButton = nil
+        renderedState = nil
+        renderedScrollState = nil
     }
 
     private func makeScrollReversalContentView() -> NSView {
+        let button = scrollReversalEnabledButton ?? HelpButton(checkboxWithTitle: "", target: nil, action: nil)
+        scrollReversalEnabledButton = button
+        refreshScrollReversalConfiguration()
         renderedScrollState = scrollRuntimeState()
         let view = makePageCanvas()
         let stack = makeVerticalStack()
         attach(stack, to: view)
         addGroupHeading("滚轮反转", to: stack)
         let card = makeCard()
-        let button = scrollReversalEnabledButton
         button.title = "启用滚轮反转"
         button.target = self
         button.action = #selector(toggleScrollReversal)
@@ -544,12 +641,13 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func toggleScrollReversal() {
-        onScrollReversalEnabledChanged(scrollReversalEnabledButton.state == .on)
+        guard let button = scrollReversalEnabledButton else { return }
+        onScrollReversalEnabledChanged(button.state == .on)
         replaceScrollPage()
     }
 
     private func refreshScrollReversalConfiguration() {
-        scrollReversalEnabledButton.state = mouseScrollReversalController.isEnabled ? .on : .off
+        scrollReversalEnabledButton?.state = mouseScrollReversalController.isEnabled ? .on : .off
     }
 
     @objc private func checkScrollPermission() {
@@ -588,11 +686,12 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 11, weight: .medium)
         label.textColor = .secondaryLabelColor
-        let sample = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 250))
+        // Static instructions need wrapping and scrolling, never an editor.
+        let sample = NSTextField(wrappingLabelWithString: "")
         let deviceInstructions = title == "鼠标滚轮"
             ? "使用外接鼠标向下滚动。启用反转后，内容移动方向应与未启用时相反。"
             : "用触控板双指向下滑动。趁手不会改变触控板的系统滚动方向。"
-        sample.string = """
+        sample.stringValue = """
         顶部 · 起点
         先缓慢向下滚动，观察内容如何移动。
         再快速滚动一次，直到看见中部标记。
@@ -614,20 +713,29 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         看到此行表示已经滚过整个试滚区。
         向上滚回顶部，可重复进行对照。
         """
-        sample.isEditable = false
-        sample.isSelectable = false
-        sample.isVerticallyResizable = true
-        sample.isHorizontallyResizable = false
-        sample.autoresizingMask = [.width]
-        sample.textContainer?.widthTracksTextView = true
-        sample.drawsBackground = false
         sample.font = .systemFont(ofSize: 11)
         sample.textColor = .secondaryLabelColor
-        sample.textContainerInset = NSSize(width: 9, height: 9)
+        sample.translatesAutoresizingMaskIntoConstraints = false
+        sample.setContentCompressionResistancePriority(.required, for: .vertical)
+        let document = FlippedSettingsView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(sample)
         let scroll = NSScrollView()
-        scroll.documentView = sample
+        scroll.documentView = document
+        let clip = scroll.contentView
+        NSLayoutConstraint.activate([
+            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            document.topAnchor.constraint(equalTo: clip.topAnchor),
+            document.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            sample.topAnchor.constraint(equalTo: document.topAnchor, constant: 9),
+            sample.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 12),
+            sample.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -12),
+            sample.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -9)
+        ])
+        // Both fixed-height samples always overflow. Reserve a legacy
+        // scroller from the first layout to avoid reflow on style changes.
         scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
+        scroll.autohidesScrollers = false
         scroll.drawsBackground = false
         scroll.wantsLayer = true
         scroll.layer?.backgroundColor = surfaceColor(.controlBackgroundColor)
@@ -650,11 +758,10 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
         return column
     }
 
-    private func makeSettingsPage(_ page: Page) -> NSView {
+    private func makeSettingsPage(_ page: Page, state: SettingsState) -> NSView {
         let view = makePageCanvas()
         let stack = makeVerticalStack()
         attach(stack, to: view)
-        let state = stateProvider()
         renderedState = state
         switch page {
         case .general:
@@ -992,7 +1099,7 @@ final class QuickToolsPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func toggleManualSleep() {
-        actions.setManualSleep(!stateProvider().manualSleepEnabled)
+        actions.setManualSleep(!stateProvider(.sleep).manualSleepEnabled)
         refreshActivePage()
     }
     @objc private func openNodeScores() { actions.openNodeScores() }

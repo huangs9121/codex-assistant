@@ -1,0 +1,42 @@
+{
+  "version": "1.6.2",
+  "build": "32",
+  "archive_sha256": "5fe7fecf48a1d2174d5ae6cf2c51362829f49e4223cab10a3ef767eef648b0ae",
+  "status": "PASS",
+  "power": "AC Power",
+  "fixture_bytes": 16777950,
+  "public_digest": "sha256:7f2850014a5934b0b23e7827a69ab14c31668be6dd8f26b5a448199d3940abc1",
+  "source": "Local energy-fixed 1.6.2 build instrumented with the release probe, not the public 1.6.2 archive",
+  "metrics": {
+    "app": {
+      "cpu_pct": 0.08356,
+      "power_mw": 2.99766,
+      "wakeups_per_sec": 0.62499,
+      "rss_median_bytes": 103596032,
+      "footprint_median_bytes": 46924808,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 0,
+      "logical_write_bytes": 0
+    },
+    "helper": {
+      "cpu_pct": 0.0109,
+      "power_mw": 0.28328,
+      "wakeups_per_sec": 0.52777,
+      "rss_median_bytes": 5521408,
+      "footprint_median_bytes": 2654592,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 0,
+      "logical_write_bytes": 0
+    },
+    "codex": {
+      "cpu_pct": 0.03388,
+      "power_mw": 1.04201,
+      "wakeups_per_sec": 1.16665,
+      "rss_median_bytes": 85671936,
+      "footprint_median_bytes": 33604688,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 258048,
+      "logical_write_bytes": 772424
+    }
+  }
+}

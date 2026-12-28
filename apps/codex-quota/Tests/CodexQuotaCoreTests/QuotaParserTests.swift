@@ -1,4 +1,5 @@
 import Darwin
+import os
 import AppKit
 import CryptoKit
 import Foundation
@@ -95,6 +96,12 @@ enum QuotaParserTests {
             ("quota store preserves both windows from JSONL", testQuotaStoreDualWindowParsing),
             ("newer model-specific pools cannot override Codex quota", testModelPoolCannotOverrideCodexQuota),
             ("live multi-bucket response uses the primary Codex quota", testLiveAccountQuotaAfterReset),
+            ("fallback reads each tail once and reuses both hits and misses", testQuotaStoreReadBudget),
+            ("fallback invalidates on replacement, truncation and removal", testQuotaStoreRefreshesChangedFiles),
+            ("fallback retries failed and short reads", testQuotaStoreRetriesReads),
+            ("fallback notices an append in the middle of a read", testQuotaStoreConcurrentAppend),
+            ("fallback shares reads across concurrent refreshes", testQuotaStoreConcurrentRefresh),
+            ("fallback joins a JSON record split across reads", testQuotaStoreSpanningRecord),
             ("empty root returns nil", testEmptyRoot),
             ("latest valid event wins within a file", testLatestValidEventInFile),
             ("truncated large-file prefix is ignored", testTruncatedLargeFilePrefix),
@@ -884,6 +891,130 @@ enum QuotaParserTests {
             && expect(snapshot?.planBadgeName, equals: "Pro 100")
     }
 
+    private static func testQuotaStoreReadBudget() -> Bool {
+        withTemporaryDirectory { root in
+            let limit = 4 * 1024 * 1024
+            let valid = tokenCountLine(primary: 35)
+            let large = root.appendingPathComponent("large.jsonl")
+            guard write(Data(repeating: 0x78, count: limit + 12), to: large),
+                  write(valid, to: root.appendingPathComponent("valid.jsonl")) else { return false }
+
+            let bytes = OSAllocatedUnfairLock(initialState: 0)
+            let store = QuotaStore { handle, count in
+                let data = try handle.read(upToCount: count)
+                bytes.withLock { $0 += data?.count ?? 0 }
+                return data
+            }
+            let first = store.latestSnapshot(in: root)
+            let firstBytes = bytes.withLock { $0 }
+            let second = store.latestSnapshot(in: root)
+            return first?.remainingPercent == 65 && first == second
+                && expect(firstBytes, equals: limit + 1 + valid.utf8.count)
+                && expect(bytes.withLock { $0 }, equals: firstBytes)
+        }
+    }
+
+    private static func testQuotaStoreRefreshesChangedFiles() -> Bool {
+        withTemporaryDirectory { root in
+            let file = root.appendingPathComponent("changes.jsonl")
+            let store = QuotaStore()
+            let date = Date(timeIntervalSince1970: 1_800_000_000)
+            let first = tokenCountLine(primary: 15)
+            let second = tokenCountLine(primary: 25)
+            guard first.utf8.count == second.utf8.count,
+                  write("not json", to: file), store.latestSnapshot(in: root) == nil,
+                  write(first, to: file), setModificationDate(date, for: file),
+                  store.latestSnapshot(in: root)?.remainingPercent == 85,
+                  write(second, to: file), setModificationDate(date, for: file),
+                  store.latestSnapshot(in: root)?.remainingPercent == 75,
+                  write("", to: file), store.latestSnapshot(in: root) == nil,
+                  write(first, to: file), store.latestSnapshot(in: root)?.remainingPercent == 85
+            else { return false }
+            do { try FileManager.default.removeItem(at: file) } catch { return false }
+            return store.latestSnapshot(in: root) == nil
+        }
+    }
+
+    private static func testQuotaStoreRetriesReads() -> Bool {
+        withTemporaryDirectory { root in
+            let file = root.appendingPathComponent("retry.jsonl")
+            guard write(tokenCountLine(primary: 10), to: file) else { return false }
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            let store = QuotaStore { handle, count in
+                let attempt = calls.withLock { count in
+                    count += 1
+                    return count
+                }
+                switch attempt {
+                case 1: throw CocoaError(.fileReadUnknown)
+                case 2: return try handle.read(upToCount: count - 1)
+                default: return try handle.read(upToCount: count)
+                }
+            }
+            return store.latestSnapshot(in: root) == nil
+                && store.latestSnapshot(in: root) == nil
+                && store.latestSnapshot(in: root)?.remainingPercent == 90
+                && store.latestSnapshot(in: root)?.remainingPercent == 90
+                && expect(calls.withLock { $0 }, equals: 3)
+        }
+    }
+
+    private static func testQuotaStoreConcurrentAppend() -> Bool {
+        withTemporaryDirectory { root in
+            let file = root.appendingPathComponent("append.jsonl")
+            guard write(tokenCountLine(primary: 30), to: file) else { return false }
+            let suffix = Data(("\n" + tokenCountLine(primary: 55)).utf8)
+            let appended = OSAllocatedUnfairLock(initialState: false)
+            let store = QuotaStore { handle, count in
+                let bytes = try handle.read(upToCount: count)
+                let shouldAppend = appended.withLock { value in
+                    defer { value = true }
+                    return !value
+                }
+                if shouldAppend {
+                    let writer = try FileHandle(forWritingTo: file)
+                    defer { try? writer.close() }
+                    try writer.seekToEnd()
+                    try writer.write(contentsOf: suffix)
+                }
+                return bytes
+            }
+            _ = store.latestSnapshot(in: root)
+            return store.latestSnapshot(in: root)?.remainingPercent == 45
+        }
+    }
+
+    private static func testQuotaStoreConcurrentRefresh() -> Bool {
+        withTemporaryDirectory { root in
+            guard write(tokenCountLine(primary: 20), to: root.appendingPathComponent("single.jsonl"))
+            else { return false }
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            let store = QuotaStore { handle, count in
+                reads.withLock { $0 += 1 }
+                return try handle.read(upToCount: count)
+            }
+            let correct = OSAllocatedUnfairLock(initialState: true)
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                if store.latestSnapshot(in: root)?.remainingPercent != 80 {
+                    correct.withLock { $0 = false }
+                }
+            }
+            return correct.withLock { $0 } && expect(reads.withLock { $0 }, equals: 1)
+        }
+    }
+
+    private static func testQuotaStoreSpanningRecord() -> Bool {
+        withTemporaryDirectory { root in
+            let valid = tokenCountLine(primary: 25)
+            let older = tokenCountLine(primary: 70)
+            let contents = older + "\r\n" + valid + "\r\n"
+                + String(repeating: "x", count: 64 * 1024 - valid.utf8.count / 2)
+            let file = root.appendingPathComponent("boundary.jsonl")
+            return write(contents, to: file)
+                && QuotaStore().latestSnapshot(in: root)?.remainingPercent == 75
+        }
+    }
+
     private static func testEmptyRoot() -> Bool {
         withTemporaryDirectory { root in
             expect(QuotaStore().latestSnapshot(in: root), equals: nil)
@@ -1047,10 +1178,11 @@ enum QuotaParserTests {
                 }
             }
 
-            return expect(
-                QuotaStore().latestSnapshot(in: root)?.remainingPercent,
-                equals: 51
-            )
+            let store = QuotaStore()
+            let first = root.appendingPathComponent("000.jsonl")
+            return expect(store.latestSnapshot(in: root)?.remainingPercent, equals: 51)
+                && setModificationDate(modificationDate.addingTimeInterval(-1), for: first)
+                && expect(store.latestSnapshot(in: root)?.remainingPercent, equals: 50)
         }
     }
 

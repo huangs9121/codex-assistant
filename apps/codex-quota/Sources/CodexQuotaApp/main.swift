@@ -133,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var refreshTimer: Timer?
     private var updatePolicyTimer: Timer?
     private var resetMonitorTimer: Timer?
-    private var accessibilityPermissionTimer: Timer?
+    private var fastRefreshTimer: FastRefreshTimer?
     private var availableRelease: GitHubRelease?
     private var currentResetCalendar: CodexResetCache?
     private var resetNotificationsInFlight: Set<String> = []
@@ -142,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var lastLiveCodexSnapshot: QuotaSnapshot?
     private var codexLiveFailingSince: Date?
     private static let codexLiveFailureGrace: TimeInterval = 180
+    private let quotaStore = QuotaStore()
     private var cachedCodexFallback: QuotaSnapshot?
     private var lastCodexFallbackRead: Date?
     private static let codexFallbackReadInterval: TimeInterval = 60
@@ -157,33 +158,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private let mouseScrollReversalController = MouseScrollReversalController()
     private let mouseGestureController = MouseGestureController()
     private let doubleCommandTapController = DoubleCommandTapController()
-    private lazy var codexInvocationSettingsPanelController = CodexInvocationSettingsPanelController(
-        text: text,
-        doubleCommandTapController: doubleCommandTapController,
-        onEnabledChanged: { [weak self] isEnabled in
-            self?.setDoubleCommandTapEnabled(isEnabled)
-        },
-        onGestureSaved: { [weak self] in
-            self?.doubleCommandTapController.reloadGesture()
-            self?.syncMenuState()
-        },
-        onPermissionRefresh: { [weak self] in
-            self?.refreshAccessibilityControllers()
-        }
-    )
-    private lazy var mouseGestureSettingsPanelController = MouseGestureSettingsPanelController(
-        text: text,
-        controller: mouseGestureController,
-        onRulesChanged: { [weak self] in
-            self?.refreshAccessibilityControllers()
-            self?.syncMenuState()
-        }
-    )
+    private func makeCodexInvocationSettingsPanelController() -> CodexInvocationSettingsPanelController {
+        CodexInvocationSettingsPanelController(
+            text: text,
+            doubleCommandTapController: doubleCommandTapController,
+            onEnabledChanged: { [weak self] isEnabled in
+                self?.setDoubleCommandTapEnabled(isEnabled)
+            },
+            onGestureSaved: { [weak self] in
+                self?.doubleCommandTapController.reloadGesture()
+                self?.syncMenuState()
+            },
+            onPermissionRefresh: { [weak self] in
+                self?.refreshAccessibilityControllers()
+            }
+        )
+    }
+    private func makeMouseGestureSettingsPanelController() -> MouseGestureSettingsPanelController {
+        MouseGestureSettingsPanelController(
+            text: text,
+            controller: mouseGestureController,
+            onRulesChanged: { [weak self] in
+                self?.refreshAccessibilityControllers()
+                self?.syncMenuState()
+            }
+        )
+    }
     private lazy var quickToolsPanelController = QuickToolsPanelController(
         text: text,
         mouseScrollReversalController: mouseScrollReversalController,
-        codexInvocationSettingsController: codexInvocationSettingsPanelController,
-        mouseGestureSettingsController: mouseGestureSettingsPanelController,
+        codexInvocationSettingsController: { [unowned self] in self.makeCodexInvocationSettingsPanelController() },
+        mouseGestureSettingsController: { [unowned self] in self.makeMouseGestureSettingsPanelController() },
         onScrollReversalEnabledChanged: { [weak self] isEnabled in
             self?.setMouseScrollReversalEnabled(isEnabled)
         }
@@ -237,11 +242,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private var isRefreshingGemini = false
     private var isScanningGeminiSessions = false
     private var statusItemSegments: [MultiStatusSegment] = []
+    private var lastStatusItems: (items: [StatusBarProviderItem], style: BatteryStyle, identity: StatusIdentityMode)?
     private var editingGeminiOnIsland = false
     private var settingsProvider: QuotaProvider {
         editingGeminiOnIsland ? .gemini : panelModel.selectedQuotaProvider
     }
-    private let nodeScoreWindowController = NodeScoreWindowController()
+    private lazy var nodeScoreWindowController = NodeScoreWindowController()
     private let taskStatusController: TaskStatusController
     private let openResetURL: (URL) -> Void
 
@@ -336,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         panelController.close()
         notchController.setEnabled(mode == .island, expand: reveal && mode == .island)
         statusItem.isVisible = mode == .menuBar
+        if mode == .menuBar { updateStatusPresentation() }
         if reveal, mode == .menuBar, let button = statusItem.button {
             DispatchQueue.main.async { [weak self] in self?.panelController.toggle(relativeTo: button) }
         }
@@ -474,27 +481,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         configureUnifiedSettings()
         setPanelDisplayMode(CommandLine.arguments.contains("--show-island") ? .island : preferences.panelDisplayMode,
                             reveal: CommandLine.arguments.contains("--show-island"))
+        fastRefreshTimer = FastRefreshTimer { [weak self] in self?.refreshOnDemand() }
+        panelController.onVisibilityChange = { [weak self] in
+            guard let self else { return }
+            updateFastRefreshTimer()
+            if panelController.isShown { refreshVisibleSessions() }
+        }
+        notchController.onExpand = { [weak self] in self?.refreshVisibleSessions() }
+        quickToolsPanelController.onRefreshDemandChange = { [weak self] in self?.updateFastRefreshTimer() }
+        displaySleepController.onActivityChange = { [weak self] in self?.updateFastRefreshTimer() }
         refreshAccessibilityControllers()
+        updateFastRefreshTimer()
         refresh()
-        let timer = Timer(
-            timeInterval: 15,
-            target: self,
-            selector: #selector(refreshFromTimer),
-            userInfo: nil,
-            repeats: true
-        )
-        timer.tolerance = 1.5
-        RunLoop.main.add(timer, forMode: .common)
-        refreshTimer = timer
-        let accessibilityTimer = Timer(
-            timeInterval: 2,
-            target: self,
-            selector: #selector(refreshAccessibilityPermissionFromTimer),
-            userInfo: nil,
-            repeats: true
-        )
-        RunLoop.main.add(accessibilityTimer, forMode: .common)
-        accessibilityPermissionTimer = accessibilityTimer
+        refreshTimer = scheduleQuotaRefresh(target: self, selector: #selector(refreshFromTimer))
         preferences.hasShownAutoRefreshNotice = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -509,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             userInfo: nil,
             repeats: true
         )
+        updateTimer.tolerance = 60
         RunLoop.main.add(updateTimer, forMode: .common)
         updatePolicyTimer = updateTimer
 
@@ -521,6 +521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             userInfo: nil,
             repeats: true
         )
+        resetTimer.tolerance = 5
         RunLoop.main.add(resetTimer, forMode: .common)
         resetMonitorTimer = resetTimer
         if CommandLine.arguments.contains("--show-quick-tools") {
@@ -536,13 +537,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        fastRefreshTimer?.stop()
+        fastRefreshTimer = nil
         notchController.setEnabled(false)
         displaySleepController.stop()
         taskSleepController.stop()
         refreshTimer?.invalidate()
         updatePolicyTimer?.invalidate()
         resetMonitorTimer?.invalidate()
-        accessibilityPermissionTimer?.invalidate()
         updateController.invalidate()
         automaticUpdateInstaller.invalidate()
         resetMonitorController.invalidate()
@@ -637,31 +639,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             self?.editingGeminiOnIsland = false
             self?.onboardingController.resumeAfterSettings()
         }
-        quickToolsPanelController.configureSettings(stateProvider: { [weak self] in
+        quickToolsPanelController.configureSettings(stateProvider: { [weak self] page in
             guard let self else { return .init() }
             var state = QuickToolsPanelController.SettingsState()
-            state.launchAtLogin = launchAtLoginController.state == .enabled
-            state.displayModeIndex = preferences.panelDisplayMode == .island ? 0 : 1
-            state.islandDisplayOptions = notchController.displayOptions
-            state.islandDisplayID = notchController.selectedDisplayID
-            state.islandDisplayDetail = notchController.displaySelectionDetail
-            state.islandDualIndex = panelModel.islandDual ? 1 : 0
-            state.islandDualLeftIndex = panelModel.islandDualLeft == .codex ? 0 : 1
-            state.manualSleepEnabled = taskSleepController.isEnabled
-            state.quotaProviderIndex = QuotaProvider.allCases.firstIndex(of: settingsProvider) ?? 0
-            state.statusBarProviders = preferences.statusBarProviders
-            state.batteryStyleIndex = BatteryStyle.allCases.firstIndex(of: preferences.batteryStyle) ?? 0
-            state.identityStyleIndex = StatusIdentityMode.allCases.firstIndex(of: preferences.identityMode) ?? 0
-            state.showsResetCountdown = preferences.showsResetCountdownInStatusBar
-            state.showsResetForecast = preferences.showsResetForecast
-            state.manualSleepDetail = taskSleepController.statusDescription
-            let detail = panelModel.quotaDetail(for: settingsProvider)
-            state.quotaStatus = detail.isEmpty ? "\(settingsProvider.title) 额度已同步。" : detail
-            let bridgeState = GeminiUsageController.bridgeState()
-            state.geminiBridgeConfigured = bridgeState == .configured
-            state.geminiBridgeDetail = geminiBridgeDescription(for: bridgeState)
-            state.launchAtLoginDetail = launchAtLoginController.state == .requiresApproval ? "请在系统登录项中允许趁手启动。" : "登录 Mac 后自动运行趁手。"
-            state.version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.5"
+            switch page {
+            case .general:
+                let launchState = launchAtLoginController.state
+                state.launchAtLogin = launchState == .enabled
+                state.launchAtLoginDetail = launchState == .requiresApproval ? "请在系统登录项中允许趁手启动。" : "登录 Mac 后自动运行趁手。"
+                state.displayModeIndex = preferences.panelDisplayMode == .island ? 0 : 1
+                state.islandDisplayOptions = notchController.displayOptions
+                state.islandDisplayID = notchController.selectedDisplayID
+                state.islandDisplayDetail = notchController.displaySelectionDetail
+                state.islandDualIndex = panelModel.islandDual ? 1 : 0
+                state.islandDualLeftIndex = panelModel.islandDualLeft == .codex ? 0 : 1
+            case .sleep:
+                state.manualSleepEnabled = taskSleepController.isEnabled
+                state.manualSleepDetail = taskSleepController.statusDescription
+            case .quota:
+                state.quotaProviderIndex = QuotaProvider.allCases.firstIndex(of: settingsProvider) ?? 0
+                state.statusBarProviders = preferences.statusBarProviders
+                state.showsResetCountdown = preferences.showsResetCountdownInStatusBar
+                state.showsResetForecast = preferences.showsResetForecast
+                let detail = panelModel.quotaDetail(for: settingsProvider)
+                state.quotaStatus = detail.isEmpty ? "\(settingsProvider.title) 额度已同步。" : detail
+                if settingsProvider == .gemini {
+                    let bridgeState = GeminiUsageController.bridgeState()
+                    state.geminiBridgeConfigured = bridgeState == .configured
+                    state.geminiBridgeDetail = geminiBridgeDescription(for: bridgeState)
+                }
+            case .appearance:
+                state.batteryStyleIndex = BatteryStyle.allCases.firstIndex(of: preferences.batteryStyle) ?? 0
+                state.identityStyleIndex = StatusIdentityMode.allCases.firstIndex(of: preferences.identityMode) ?? 0
+            case .about:
+                state.version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.5"
+            case .globalShortcut, .rightClickGesture, .scrollReversal:
+                break
+            }
             return state
         }, actions: actions)
         notchController.onDisplaysChanged = { [weak self] in self?.quickToolsPanelController.refreshSettings() }
@@ -874,6 +888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func syncMenuState() {
+        updateFastRefreshTimer()
         quickToolsPanelController.refreshSettings()
         for (mode, item) in panelModeItems { item.state = mode == preferences.panelDisplayMode ? .on : .off }
         panelModel.updateQuickTools(scroll: mouseScrollReversalController.isRunning,
@@ -936,6 +951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func updateStatusPresentation() {
+        guard preferences.panelDisplayMode == .menuBar else { return }
         let now = Date()
         let providers = preferences.statusBarProviders
         let items: [StatusBarProviderItem] = providers.map { provider in
@@ -956,10 +972,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                 compactReset: compactReset
             )
         }
+        let style = preferences.batteryStyle
+        let identity = preferences.identityMode
+        // Fresh observations often have the same pixels, segments and accessibility label.
+        if let lastStatusItems, lastStatusItems == (items, style, identity),
+           statusItem.button?.image != nil { return }
+        lastStatusItems = (items, style, identity)
         let presentation = renderer.multiPresentation(
             items: items,
-            style: preferences.batteryStyle,
-            identityMode: preferences.identityMode,
+            style: style,
+            identityMode: identity,
             language: language
         )
         statusItemSegments = presentation.segments
@@ -1153,26 +1175,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
     }
 
+    private func updateFastRefreshTimer() {
+        guard let fastRefreshTimer else { return }
+        let needsRetry = (mouseScrollReversalController.isEnabled && !mouseScrollReversalController.isRunning)
+            || (doubleCommandTapController.isEnabled && !doubleCommandTapController.isRunning)
+            || (mouseGestureController.preferences.isEnabled && !mouseGestureController.isRunning
+                && mouseGestureController.hasEnabledRules)
+        fastRefreshTimer.update(
+            retryPermissions: needsRetry,
+            menuTraffic: panelModel.needsTrafficRefresh(menuVisible: panelController.isShown),
+            settings: quickToolsPanelController.needsPeriodicRefresh,
+            protectingTasks: displaySleepController.isActive
+        )
+    }
+
     @objc private func refreshFromTimer() {
+        // Recheck demand on the normal cadence in case a listener stopped
+        // outside the settings UI. Existing tap callbacks handle disabled taps.
+        updateFastRefreshTimer()
+        if fastRefreshTimer?.retryOnNormalTick == true { refreshOnDemand() }
         refresh()
     }
 
-    @objc private func refreshAccessibilityPermissionFromTimer() {
+    private func refreshOnDemand() {
         let previous = (mouseScrollReversalController.isRunning,
                         mouseGestureController.isRunning,
                         doubleCommandTapController.isRunning)
         refreshAccessibilityControllers()
-        if panelController.isShown { panelModel.traffic.refresh() }
-        // Fast completion detection is needed only while holding a sleep assertion.
-        // Otherwise, task scans retain the normal 15-second refresh cadence.
-        if displaySleepController.isActive {
-            refreshTaskStatuses()
-        }
+        if panelModel.needsTrafficRefresh(menuVisible: panelController.isShown) { panelModel.traffic.refresh() }
+        if displaySleepController.isActive { refreshTaskStatuses() }
         let current = (mouseScrollReversalController.isRunning,
                        mouseGestureController.isRunning,
                        doubleCommandTapController.isRunning)
-        if previous != current { syncMenuState() }
-        else { quickToolsPanelController.refreshSettings() }
+        if previous != current {
+            syncMenuState()
+        } else {
+            if quickToolsPanelController.needsPeriodicRefresh { quickToolsPanelController.refreshSettings() }
+            updateFastRefreshTimer()
+        }
     }
 
     @objc private func checkForUpdatesFromTimer() {
@@ -1363,14 +1403,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         "\(version.major).\(version.minor).\(version.patch)"
     }
 
-    private func refresh() {
-        if preferences.panelDisplayMode == .menuBar { panelModel.traffic.refresh() }
-        refreshClaudeQuota()
-        refreshGeminiQuota()
-        panelModel.tick()
-        refreshTaskStatuses()
+    private func refreshVisibleSessions() {
         refreshClaudeSessions()
         refreshGeminiSessions()
+    }
+
+    private func refresh() {
+        // The traffic view refreshes on open, then shares the visible 2s timer.
+        refreshClaudeQuota()
+        refreshGeminiQuota()
+        // Both panels refresh their clock as they open. A collapsed island
+        // still uses the current time to choose its limiting quota window.
+        if panelController.isShown || preferences.panelDisplayMode == .island { panelModel.tick() }
+        if !displaySleepController.isActive { refreshTaskStatuses() }
+        if panelModel.needsProviderSessionScan(listVisible: panelController.isShown || notchController.isExpanded) {
+            refreshVisibleSessions()
+        }
         refreshCodexQuota()
     }
 
@@ -1411,8 +1459,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             return
         }
         let sessionsRoot = sessionsRoot
+        let quotaStore = quotaStore
         refreshQueue.async { [weak self] in
-            let fallback = QuotaStore().latestSnapshot(in: sessionsRoot)
+            let fallback = quotaStore.latestSnapshot(in: sessionsRoot)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 cachedCodexFallback = fallback
@@ -1516,7 +1565,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let key = "claudeQuotaResetNotificationState"
         let old = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(QuotaResetNotificationState.self, from: $0) }
         let detection = QuotaResetDetector.evaluate(snapshot, state: old)
-        if let data = try? JSONEncoder().encode(detection.state) { UserDefaults.standard.set(data, forKey: key) }
+        if old != detection.state, let data = try? JSONEncoder().encode(detection.state) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
         guard let start = detection.cycleStartToNotify else { return }
         Task { @MainActor in
             let center = UNUserNotificationCenter.current()
@@ -1692,7 +1743,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let key = "geminiQuotaResetNotificationState"
         let old = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(QuotaResetNotificationState.self, from: $0) }
         let detection = QuotaResetDetector.evaluate(snapshot, state: old)
-        if let data = try? JSONEncoder().encode(detection.state) { UserDefaults.standard.set(data, forKey: key) }
+        if old != detection.state, let data = try? JSONEncoder().encode(detection.state) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
         guard let start = detection.cycleStartToNotify else { return }
         Task { @MainActor in
             let center = UNUserNotificationCenter.current()
@@ -1816,11 +1869,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func handleQuotaResetNotification(_ snapshot: QuotaSnapshot) {
-        let detection = QuotaResetDetector.evaluate(
-            snapshot,
-            state: preferences.quotaResetNotificationState
-        )
-        preferences.quotaResetNotificationState = detection.state
+        let previous = preferences.quotaResetNotificationState
+        let detection = QuotaResetDetector.evaluate(snapshot, state: previous)
+        if previous != detection.state { preferences.quotaResetNotificationState = detection.state }
         guard let newCycleStart = detection.cycleStartToNotify else {
             return
         }
@@ -2172,7 +2223,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 }
 
+@MainActor
+func scheduleQuotaRefresh(target: AnyObject, selector: Selector) -> Timer {
+    let timer = Timer(timeInterval: 15, target: target, selector: selector, userInfo: nil, repeats: true)
+    timer.tolerance = 1.5
+    RunLoop.main.add(timer, forMode: .common)
+    return timer
+}
+
 let application = NSApplication.shared
+if CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--check-release-") }) {
+    guard let probe = ReleaseProbe(arguments: CommandLine.arguments) else { exit(64) }
+    application.delegate = probe
+    withExtendedLifetime(probe) { application.run() }
+    exit(0)
+}
 if CommandLine.arguments.contains("--notch-preview") {
     let args = CommandLine.arguments
     let state = args.firstIndex(of: "--state").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? "tasks"

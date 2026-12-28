@@ -42,7 +42,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         }
     }
 
-    private let tableView = NSTableView()
+    let tableView = NSTableView()
     private lazy var removeButton = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
     private let rulesScrollView = NSScrollView()
     private let enabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -54,7 +54,6 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
     private var exclusionsPanel: NSPanel?
     private let permissionLabel = NSTextField(wrappingLabelWithString: "")
     private let accessibilityButton = HelpButton(title: "", target: nil, action: nil)
-    private var permissionTimer: Timer?
     private lazy var embeddedContentView = makeContentView()
 
     init(
@@ -79,25 +78,14 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         refreshGlobalSettings()
         refreshPermissionStatus()
         adjustRuleColumns()
-        permissionTimer?.invalidate()
-        let timer = Timer(
-            timeInterval: 2,
-            target: self,
-            selector: #selector(refreshPermissionStatusFromTimer),
-            userInfo: nil,
-            repeats: true
-        )
-        RunLoop.main.add(timer, forMode: .common)
-        permissionTimer = timer
     }
 
     func didHide() {
         stopRecording()
         manualPopover.close()
         appPickerPopover.close()
+        closeSystemActionPanel()
         closeExclusions()
-        permissionTimer?.invalidate()
-        permissionTimer = nil
     }
 
     func hostWindowDidResignKey() {
@@ -915,14 +903,7 @@ final class MouseGestureSettingsPanelController: NSObject, NSTableViewDataSource
         refreshPermissionStatus()
     }
 
-    @objc private func refreshPermissionStatusFromTimer() {
-        if controller.preferences.isEnabled, controller.hasEnabledRules, !controller.isRunning {
-            _ = controller.startIfPermitted()
-        }
-        refreshPermissionStatus()
-    }
-
-    private func refreshPermissionStatus() {
+    func refreshPermissionStatus() {
         let trusted = controller.isAccessibilityTrusted
         permissionLabel.stringValue = trusted
             ? text.rightClickShortcutPermissionGranted

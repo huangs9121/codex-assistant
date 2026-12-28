@@ -131,6 +131,10 @@ final class StatusPanelModel: ObservableObject {
         notifyContentChange()
     }
 
+    func needsTrafficRefresh(menuVisible: Bool) -> Bool {
+        menuVisible && defaults.bool(forKey: "shadowrocketTrafficEnabled")
+    }
+
     let traffic: ShadowrocketTrafficController
     private let store: TaskStatusStore
 
@@ -185,6 +189,16 @@ final class StatusPanelModel: ObservableObject {
 
     @Published private(set) var canClearClaudeSessions = false
     @Published private(set) var canClearGeminiSessions = false
+
+    // Continue observing cleared conversations so an active turn restores
+    // them even if it finishes before the list is next opened.
+    func needsProviderSessionScan(listVisible: Bool) -> Bool {
+        switch selectedQuotaProvider {
+        case .claude: listVisible || !hiddenClaudeSessionIDs.isEmpty
+        case .gemini: listVisible || !hiddenGeminiSessionIDs.isEmpty
+        case .codex: false
+        }
+    }
 
     func updateClaudeSessions(_ sessions: [ClaudeCodeSession]) {
         scannedClaudeSessions = sessions
@@ -242,12 +256,15 @@ final class StatusPanelModel: ObservableObject {
     }
 
     func update(snapshot: QuotaSnapshot?) {
+        guard codexSnapshot != snapshot else { return }
         codexSnapshot = snapshot
         if selectedQuotaProvider == .codex { self.snapshot = snapshot }
         notifyContentChange()
     }
 
     func updateClaude(snapshot: QuotaSnapshot?, status: String, detail: String = "", stale: Bool = false) {
+        guard claudeSnapshot != snapshot || claudeQuotaStatus != status
+            || claudeQuotaDetail != detail || claudeQuotaStale != stale else { return }
         claudeSnapshot = snapshot
         claudeQuotaStatus = status
         claudeQuotaDetail = detail
@@ -263,6 +280,8 @@ final class StatusPanelModel: ObservableObject {
         stale: Bool = false,
         needsBridgeSetup: Bool = false
     ) {
+        guard geminiSnapshot != snapshot || geminiQuotaStatus != status || geminiQuotaDetail != detail
+            || geminiQuotaStale != stale || geminiNeedsBridgeSetup != needsBridgeSetup else { return }
         geminiSnapshot = snapshot
         geminiQuotaStatus = status
         geminiQuotaDetail = detail
@@ -359,10 +378,28 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
     /// Compact width tailored for the stacked multi-platform quota overview cards.
     static let panelWidth: CGFloat = 332
 
-    private let popover = NSPopover()
-    let hostingController: NSHostingController<StatusPanelView>
+    private(set) var activePopover: NSPopover?
+    private var popover: NSPopover {
+        if let activePopover { return activePopover }
+        let panel = NSPopover()
+        panel.behavior = .transient
+        panel.animates = true
+        panel.delegate = self
+        activePopover = panel
+        return panel
+    }
+    private let makeContent: (NSPopover) -> StatusPanelView
+    var hostingController: NSHostingController<StatusPanelView> {
+        if let existing = popover.contentViewController as? NSHostingController<StatusPanelView> {
+            return existing
+        }
+        let host = NSHostingController(rootView: makeContent(popover))
+        popover.contentViewController = host
+        return host
+    }
     private let model: StatusPanelModel
     private weak var statusButton: NSStatusBarButton?
+    var onVisibilityChange: (() -> Void)?
     private var countdownTimer: Timer?
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -387,22 +424,21 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
         onOpenGeminiSettings: @escaping () -> Void = {}
     ) {
         self.model = model
-        let panelPopover = popover
-        hostingController = NSHostingController(
-            rootView: StatusPanelView(
+        makeContent = { panelPopover in
+            StatusPanelView(
                 model: model,
                 text: text,
                 onSettingsMenu: onSettingsMenu,
-                onQuickTools: {
-                    panelPopover.performClose(nil)
+                onQuickTools: { [weak panelPopover] in
+                    panelPopover?.performClose(nil)
                     onQuickTools()
                 },
-                onNodeScores: {
-                    panelPopover.performClose(nil)
+                onNodeScores: { [weak panelPopover] in
+                    panelPopover?.performClose(nil)
                     onNodeScores()
                 },
-                onDisplaySleep: {
-                    panelPopover.performClose(nil)
+                onDisplaySleep: { [weak panelPopover] in
+                    panelPopover?.performClose(nil)
                     onDisplaySleep()
                 },
                 onOpenResetAnnouncement: onOpenResetAnnouncement,
@@ -413,40 +449,35 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
                 onClearCompletedTasks: onClearCompletedTasks,
                 onClearFinishedThreads: onClearFinishedThreads,
                 onToggleSleep: onToggleSleep,
-                onOpenClaudeSession: { session in
-                    panelPopover.performClose(nil)
+                onOpenClaudeSession: { [weak panelPopover] session in
+                    panelPopover?.performClose(nil)
                     onOpenClaudeSession(session)
                 },
-                onOpenGeminiSession: { session in
-                    panelPopover.performClose(nil)
+                onOpenGeminiSession: { [weak panelPopover] session in
+                    panelPopover?.performClose(nil)
                     onOpenGeminiSession(session)
                 },
-                onOpenGeminiSettings: {
-                    panelPopover.performClose(nil)
+                onOpenGeminiSettings: { [weak panelPopover] in
+                    panelPopover?.performClose(nil)
                     onOpenGeminiSettings()
                 }
             )
-        )
+        }
         super.init()
 
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
-        popover.contentViewController = hostingController
         model.onContentChange = { [weak self] in
-            guard let self, popover.isShown else { return }
+            guard let self, self.isShown else { return }
             resizeToFit()
         }
-        resizeToFit()
     }
 
     var isShown: Bool {
-        popover.isShown
+        activePopover?.isShown == true
     }
 
     func toggle(relativeTo button: NSStatusBarButton) {
-        if popover.isShown {
-            popover.performClose(nil)
+        if isShown {
+            close()
             return
         }
         model.traffic.refresh()
@@ -461,29 +492,35 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
         )
         // AppKit otherwise assigns first responder to the first toolbar button.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.popover.isShown else { return }
+            guard let self, self.isShown else { return }
             self.hostingController.view.window?.makeFirstResponder(nil)
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.resizeToFit()
+            self.resizeToFit()
         }
     }
 
     func close() {
-        popover.performClose(nil)
+        activePopover?.performClose(nil)
     }
 
     func popoverDidClose(_ notification: Notification) {
+        if let source = notification.object as? NSPopover, source !== activePopover { return }
         removeClickMonitors()
+        // Drop the offscreen SwiftUI graph and its running-task animations.
+        // All persistent selection and expansion state belongs to the model.
+        activePopover?.delegate = nil
+        activePopover?.contentViewController = nil
+        activePopover = nil
         model.traffic.setExpanded(false)
         stopCountdownTimer()
         statusButton?.highlight(false)
         statusButton = nil
+        onVisibilityChange?()
     }
 
     func popoverDidShow(_ notification: Notification) {
         installClickMonitors()
         startCountdownTimer()
+        onVisibilityChange?()
     }
 
     private func installClickMonitors() {
@@ -495,7 +532,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, self.popover.isShown else { return }
+                guard let self, self.isShown else { return }
                 if event.window === self.hostingController.view.window { return }
                 // The status button toggles on mouse-up; closing on mouse-down would reopen it.
                 if let button = self.statusButton, event.window === button.window,
@@ -522,6 +559,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
                 self?.model.tick()
             }
         }
+        timer.tolerance = 1
         RunLoop.main.add(timer, forMode: .common)
         countdownTimer = timer
     }
@@ -538,9 +576,7 @@ final class StatusPanelController: NSObject, NSPopoverDelegate {
         guard height.isFinite, height > 0 else {
             return
         }
-        popover.contentSize = NSSize(
-            width: Self.panelWidth,
-            height: height
-        )
+        let size = NSSize(width: Self.panelWidth, height: height)
+        if popover.contentSize != size { popover.contentSize = size }
     }
 }

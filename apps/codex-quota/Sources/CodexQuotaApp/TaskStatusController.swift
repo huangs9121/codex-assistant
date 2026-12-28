@@ -1,6 +1,7 @@
 import CodexQuotaCore
 import AppKit
 import Foundation
+import Darwin
 
 @MainActor
 final class TaskStatusController {
@@ -19,7 +20,8 @@ final class TaskStatusController {
     private let store: TaskStatusStore
     private let queue = DispatchQueue(
         label: "CodexQuota.taskStatus",
-        qos: .utility
+        qos: .utility,
+        autoreleaseFrequency: .workItem
     )
     private var pendingClear: (@MainActor (Result) -> Void)?
     private var pendingArchive: (@MainActor (Result) -> Void)?
@@ -102,6 +104,9 @@ final class TaskStatusController {
             sessionsDirectory: homeDirectory.appendingPathComponent(
                 ".codex/sessions",
                 isDirectory: true
+            ),
+            checkpointURL: homeDirectory.appendingPathComponent(
+                "Library/Caches/local.openclaw.codexquota/SessionScan/cursors-v1"
             )
         )
         store = TaskStatusStore(defaults: defaults)
@@ -145,8 +150,8 @@ final class TaskStatusController {
         let parsers = parsers
         let desktopSessionScanner = desktopSessionScanner
         queue.async { [weak self] in
-            let tasks = TaskStatusSnapshotMerger.merge(parsers.map { $0.snapshots() })
-            let ownership = Self.sessionOwnership()
+            let tasks = TaskStatusSnapshotMerger.merge(parsers.map { parser in autoreleasepool { parser.snapshots() } })
+            let ownership = autoreleasepool { Self.sessionOwnership() }
             let snapshots = desktopSessionScanner.candidateSnapshots(since: .distantPast).map {
                 $0.reconcilingOwner(isOwned: ownership.owned.contains($0.id))
             }
@@ -170,11 +175,8 @@ final class TaskStatusController {
                         desktopThreads: snapshots,
                         desktopThreadGroups: desktopThreadGroups(snapshots),
                         cliProcesses: cliProcesses,
-                        hasRunningTasks: TaskSleepActivity.hasRunningTasks(
-                            cliTasks: tasks,
-                            desktopThreads: snapshots.filter { cliProcesses[$0.id] == nil },
-                            codexDesktopLaunchDate:
-                                Self.codexDesktopLaunchDate()
+                        hasRunningTasks: Self.hasRunningTasks(
+                            tasks: tasks, desktopThreads: snapshots, cliProcesses: cliProcesses
                         ),
                         hasCompletedTasks: tasks.contains {
                             $0.status.isClearable
@@ -195,9 +197,9 @@ final class TaskStatusController {
         let desktopSessionScanner = desktopSessionScanner
         queue.async { [weak self] in
             let tasks = TaskStatusSnapshotMerger.merge(
-                parsers.map { $0.snapshots() }
+                parsers.map { parser in autoreleasepool { parser.snapshots() } }
             )
-            let ownership = Self.sessionOwnership()
+            let ownership = autoreleasepool { Self.sessionOwnership() }
             let desktopSnapshots = desktopSessionScanner.candidateSnapshots(since: .distantPast).map {
                 $0.reconcilingOwner(isOwned: ownership.owned.contains($0.id))
             }
@@ -207,22 +209,15 @@ final class TaskStatusController {
                     return
                 }
                 isChecking = false
-                let detection = TaskCompletionDetector.evaluate(
-                    tasks,
-                    state: store.notificationState
-                )
-                store.notificationState = detection.state
+                let detection = detectCompletion(tasks)
                 completion(
                     Result(
                         tasks: tasks,
                         desktopThreads: desktopSnapshots,
                         desktopThreadGroups: desktopThreadGroups(desktopSnapshots),
                         cliProcesses: cliProcesses,
-                        hasRunningTasks: TaskSleepActivity.hasRunningTasks(
-                            cliTasks: tasks,
-                            desktopThreads: desktopSnapshots.filter { cliProcesses[$0.id] == nil },
-                            codexDesktopLaunchDate:
-                                Self.codexDesktopLaunchDate()
+                        hasRunningTasks: Self.hasRunningTasks(
+                            tasks: tasks, desktopThreads: desktopSnapshots, cliProcesses: cliProcesses
                         ),
                         hasCompletedTasks: tasks.contains {
                             $0.status.isClearable
@@ -251,9 +246,9 @@ final class TaskStatusController {
                 )
             }
             let tasks = TaskStatusSnapshotMerger.merge(
-                parsers.map { $0.snapshots() }
+                parsers.map { parser in autoreleasepool { parser.snapshots() } }
             )
-            let ownership = Self.sessionOwnership()
+            let ownership = autoreleasepool { Self.sessionOwnership() }
             let desktopSnapshots = desktopSessionScanner.candidateSnapshots(since: .distantPast).map {
                 $0.reconcilingOwner(isOwned: ownership.owned.contains($0.id))
             }
@@ -263,22 +258,15 @@ final class TaskStatusController {
                     return
                 }
                 isChecking = false
-                let detection = TaskCompletionDetector.evaluate(
-                    tasks,
-                    state: store.notificationState
-                )
-                store.notificationState = detection.state
+                let detection = detectCompletion(tasks)
                 completion(
                     Result(
                         tasks: tasks,
                         desktopThreads: desktopSnapshots,
                         desktopThreadGroups: desktopThreadGroups(desktopSnapshots),
                         cliProcesses: cliProcesses,
-                        hasRunningTasks: TaskSleepActivity.hasRunningTasks(
-                            cliTasks: tasks,
-                            desktopThreads: desktopSnapshots.filter { cliProcesses[$0.id] == nil },
-                            codexDesktopLaunchDate:
-                                Self.codexDesktopLaunchDate()
+                        hasRunningTasks: Self.hasRunningTasks(
+                            tasks: tasks, desktopThreads: desktopSnapshots, cliProcesses: cliProcesses
                         ),
                         hasCompletedTasks: tasks.contains {
                             $0.status.isClearable
@@ -330,9 +318,9 @@ final class TaskStatusController {
                 }
             }
             let tasks = TaskStatusSnapshotMerger.merge(
-                parsers.map { $0.snapshots() }
+                parsers.map { parser in autoreleasepool { parser.snapshots() } }
             )
-            let ownership = Self.sessionOwnership()
+            let ownership = autoreleasepool { Self.sessionOwnership() }
             let desktopSnapshots = desktopSessionScanner.candidateSnapshots(since: .distantPast).map {
                 $0.reconcilingOwner(isOwned: ownership.owned.contains($0.id))
             }
@@ -342,22 +330,15 @@ final class TaskStatusController {
                     return
                 }
                 isChecking = false
-                let detection = TaskCompletionDetector.evaluate(
-                    tasks,
-                    state: store.notificationState
-                )
-                store.notificationState = detection.state
+                let detection = detectCompletion(tasks)
                 completion(
                     Result(
                         tasks: tasks,
                         desktopThreads: desktopSnapshots,
                         desktopThreadGroups: desktopThreadGroups(desktopSnapshots),
                         cliProcesses: cliProcesses,
-                        hasRunningTasks: TaskSleepActivity.hasRunningTasks(
-                            cliTasks: tasks,
-                            desktopThreads: desktopSnapshots.filter { cliProcesses[$0.id] == nil },
-                            codexDesktopLaunchDate:
-                                Self.codexDesktopLaunchDate()
+                        hasRunningTasks: Self.hasRunningTasks(
+                            tasks: tasks, desktopThreads: desktopSnapshots, cliProcesses: cliProcesses
                         ),
                         hasCompletedTasks: tasks.contains {
                             $0.status.isClearable
@@ -369,7 +350,33 @@ final class TaskStatusController {
         }
     }
 
+    // A new scan timestamp matters for late-arriving historical files but
+    // should not cause a preferences write on every idle tick. Persist every
+    // real transition immediately, and flush the timestamp alone on quit or
+    // after five minutes. A changed external baseline always takes priority.
+    private var deferredScan: (baseline: TaskNotificationState, latest: TaskNotificationState)?
+
+    func detectCompletion(_ tasks: [TaskStatusSnapshot], now: Date = Date()) -> TaskCompletionDetection {
+        let durable = store.notificationState
+        let last = deferredScan?.baseline == durable ? deferredScan?.latest ?? durable : durable
+        let result = TaskCompletionDetector.evaluate(tasks, state: last, now: now)
+        if let durable,
+           durable.unfinishedSessionUUIDs == result.state.unfinishedSessionUUIDs,
+           durable.notifiedSessionUUIDs == result.state.notifiedSessionUUIDs,
+           (0..<300).contains(now.timeIntervalSince(durable.lastScannedAt)) {
+            deferredScan = (durable, result.state)
+        } else {
+            store.notificationState = result.state
+            deferredScan = nil
+        }
+        return result
+    }
+
     func invalidate() {
+        if let pending = deferredScan, store.notificationState == pending.baseline {
+            store.notificationState = pending.latest
+        }
+        deferredScan = nil
         invalidated = true
         pendingClear = nil
     }
@@ -378,14 +385,120 @@ final class TaskStatusController {
         sessionOwnership().cli
     }
 
-    nonisolated private static func sessionOwnership() -> (cli: [String: CodexCLIProcess], owned: Set<String>) {
-        let locks = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/thread-writer-locks", isDirectory: true)
-        let lockURLs = ((try? FileManager.default.contentsOfDirectory(at: locks, includingPropertiesForKeys: nil)) ?? [])
+    nonisolated private static func lockCandidatePIDs() -> ArraySlice<pid_t>? {
+        // A process name or a previous holder cannot prove current ownership.
+        var pids = [pid_t](repeating: 0, count: 8192)
+        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
+        guard count > 0, count < pids.count else { return nil }
+        return pids.prefix(count)
+    }
+
+    // Darwin libproc is also used by the sleep helper. Its SDK interfaces can
+    // change, so only accept a complete, unambiguous set of descriptor matches.
+    // Query metadata once for all locks, never paths or arguments of other apps.
+    nonisolated private static func descriptorOwners(
+        _ locks: [URL], processes: ArraySlice<pid_t>
+    ) -> [String: Int]? {
+        struct Identity: Hashable {
+            let device: UInt32
+            let inode: UInt64
+        }
+        func identity(_ url: URL) -> Identity? {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == getuid(), info.st_nlink == 1, info.st_size == 0 else { return nil }
+            return Identity(device: UInt32(bitPattern: info.st_dev), inode: info.st_ino)
+        }
+        var targets: [Identity: URL] = [:]
+        for lock in locks {
+            guard let key = identity(lock), targets[key] == nil else { return nil }
+            targets[key] = lock
+        }
+        // A full list may be truncated, so defer the entire poll to lsof.
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: 8192)
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let capacity = Int32(descriptors.count * stride)
+        var node = vnode_fdinfo()
+        let nodeSize = Int32(MemoryLayout<vnode_fdinfo>.size)
+        var owners: [Identity: Int] = [:]
+        for pid in processes where pid > 0 {
+            errno = 0
+            let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, capacity)
+            // Like lsof, skip processes we cannot see and those that have exited.
+            if bytes <= 0 && (errno == EPERM || errno == ESRCH) { continue }
+            guard bytes >= 0, bytes < capacity, Int(bytes) % stride == 0,
+                  bytes > 0 || errno == 0 else { return nil }
+            // lsof -X also sees file ports. Leave such cases to the system tool.
+            errno = 0
+            guard proc_pidinfo(pid, PROC_PIDLISTFILEPORTS, 0, nil, 0) == 0, errno == 0 else { return nil }
+            for fd in descriptors.prefix(Int(bytes) / stride) where fd.proc_fdtype == PROX_FDTYPE_VNODE {
+                errno = 0
+                let size = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEINFO, &node, nodeSize)
+                if size <= 0 && (errno == EPERM || errno == ESRCH || errno == EBADF) { continue }
+                guard size == nodeSize else { return nil }
+                let file = node.pvi.vi_stat
+                let key = Identity(device: file.vst_dev, inode: file.vst_ino)
+                guard targets[key] != nil else { continue }
+                if let other = owners[key], other != Int(pid) { return nil }
+                owners[key] = Int(pid)
+            }
+        }
+        guard owners.count == targets.count else { return nil }
+        var result: [String: Int] = [:]
+        for (key, lock) in targets {
+            guard identity(lock) == key else { return nil }
+            result[lock.deletingPathExtension().lastPathComponent] = owners[key]
+        }
+        return result
+    }
+
+    // The CLI parser rejects ps tty == "??". Only bypass ps when every
+    // descriptor owner still exists and Darwin confirms there is no terminal.
+    nonisolated static func isLiveWithoutTerminal(_ info: proc_bsdinfo, pid: pid_t) -> Bool {
+        let disallowed = UInt32(PROC_FLAG_INEXIT | PROC_FLAG_CTTY | PROC_FLAG_CONTROLT)
+        return pid > 0 && info.pbi_pid == UInt32(pid) && info.pbi_uid == getuid()
+            && (info.pbi_status == SRUN || info.pbi_status == SSLEEP)
+            && info.pbi_flags & disallowed == 0
+            && info.e_tdev == UInt32.max && info.e_tpgid == 0 // Darwin NODEV is (dev_t)-1.
+    }
+
+    nonisolated private static func confirmedWithoutTerminal(_ owner: Int) -> Bool {
+        guard let pid = pid_t(exactly: owner), pid > 0 else { return false }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size
+            && isLiveWithoutTerminal(info, pid: pid)
+    }
+
+    nonisolated static func sessionOwnership(
+        in locks: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/thread-writer-locks", isDirectory: true),
+        processes: @autoclosure () -> ArraySlice<pid_t>? = lockCandidatePIDs(),
+        run override: ((String, [String], Bool) -> String?)? = nil
+    ) -> (cli: [String: CodexCLIProcess], owned: Set<String>) {
+        let run = override ?? processOutput
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        let lockURLs = ((try? FileManager.default.contentsOfDirectory(at: locks, includingPropertiesForKeys: Array(keys))) ?? [])
             .filter { $0.pathExtension == "lock" && UUID(uuidString: $0.deletingPathExtension().lastPathComponent) != nil }
-        guard !lockURLs.isEmpty,
-              let lsof = processOutput("/usr/sbin/lsof", ["-Fpn"] + lockURLs.map(\.path), allowPartial: true)
-        else { return ([:], []) }
+        guard !lockURLs.isEmpty else { return ([:], []) }
+        // Darwin lsof -X skips mapped images and directories. Codex holds its empty
+        // lock files by descriptor. Keep the full lookup for any unfamiliar format.
+        let emptyFiles = lockURLs.allSatisfy { url in
+            guard let info = try? url.resourceValues(forKeys: keys) else { return false }
+            return info.isRegularFile == true && info.fileSize == 0
+        }
+        if emptyFiles, let pids = processes(), let owners = descriptorOwners(lockURLs, processes: pids) {
+            if override == nil, !owners.isEmpty, Set(owners.values).allSatisfy(confirmedWithoutTerminal) {
+                return ([:], Set(owners.keys))
+            }
+            return classifyOwners(owners, run: run)
+        }
+        let arguments = ["-Fpn"] + lockURLs.map(\.path)
+        // -V emits a diagnostic on stdout even when no files have holders. An
+        // empty response (e.g. unsupported option) falls back to the original scan.
+        var listing = emptyFiles ? run("/usr/sbin/lsof", ["-X", "-V"] + arguments, true) : nil
+        if listing?.isEmpty ?? true { listing = run("/usr/sbin/lsof", arguments, true) }
+        guard let lsof = listing else { return ([:], []) }
         var pid = 0
         var owners: [String: Int] = [:]
         for line in lsof.split(separator: "\n") {
@@ -396,9 +509,15 @@ final class TaskStatusController {
                 if UUID(uuidString: id) != nil { owners[id] = pid }
             }
         }
+        return classifyOwners(owners, run: run)
+    }
+
+    nonisolated private static func classifyOwners(
+        _ owners: [String: Int], run: (String, [String], Bool) -> String?
+    ) -> (cli: [String: CodexCLIProcess], owned: Set<String>) {
         let pids = Array(Set(owners.values))
         guard !pids.isEmpty,
-              let ps = processOutput("/bin/ps", ["-o", "pid=,tty=,comm=,args=", "-p", pids.map(String.init).joined(separator: ",")])
+              let ps = run("/bin/ps", ["-o", "pid=,tty=,comm=,args=", "-p", pids.map(String.init).joined(separator: ",")], false)
         else { return ([:], []) }
         let cli = CodexCLIProcess.sessions(owners: owners, processList: ps)
         return (cli, Set(owners.keys))
@@ -464,9 +583,21 @@ final class TaskStatusController {
         }
     }
 
+    static func hasRunningTasks(
+        tasks: [TaskStatusSnapshot], desktopThreads: [CodexDesktopThreadSnapshot],
+        cliProcesses: [String: CodexCLIProcess],
+        launchDate: @MainActor () -> Date? = codexDesktopLaunchDate
+    ) -> Bool {
+        let activeDesktop = desktopThreads.filter { $0.isRunning && cliProcesses[$0.id] == nil }
+        let needsLaunchDate = !activeDesktop.isEmpty && !tasks.contains { $0.status == .running }
+        return TaskSleepActivity.hasRunningTasks(
+            cliTasks: tasks, desktopThreads: activeDesktop,
+            codexDesktopLaunchDate: needsLaunchDate ? launchDate() : nil
+        )
+    }
+
     private static func codexDesktopLaunchDate() -> Date? {
-        NSWorkspace.shared.runningApplications
-            .filter { $0.bundleIdentifier == "com.openai.codex" }
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex")
             .compactMap(\.launchDate)
             .max()
     }

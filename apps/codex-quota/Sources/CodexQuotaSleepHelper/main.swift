@@ -8,7 +8,9 @@ private enum Configuration {
     static let helper = root + "/CodexQuotaSleepHelper"
     static let daemon = "/Library/LaunchDaemons/" + label + ".plist"
     static let journal = root + "/active-lease"
-    static let interval: TimeInterval = 2
+    // Leave room for timer coalescing inside the original two-second poll.
+    static let interval: TimeInterval = 1.85
+    static let tolerance: TimeInterval = 0.1
 }
 
 private struct Journal {
@@ -43,12 +45,11 @@ struct CodexQuotaSleepHelper {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments == ["--run"] {
             guard geteuid() == 0 else { exit(EXIT_FAILURE) }
-            let service = SleepLeaseService()
-            service.evaluate()
-            Timer.scheduledTimer(withTimeInterval: Configuration.interval, repeats: true) { _ in
-                service.evaluate()
-            }
+            start(SleepLeaseService())
             RunLoop.current.run()
+        } else if arguments == ["--check-release-idle"] {
+            guard getuid() != 0, geteuid() == getuid() else { exit(EXIT_FAILURE) }
+            checkReleaseIdle()
         } else if arguments.count == 2, arguments[0] == "--install", let uidText = arguments.last {
             guard geteuid() == 0, let uid = UInt32(uidText), uid > 0 else { exit(EXIT_FAILURE) }
             do {
@@ -58,9 +59,38 @@ struct CodexQuotaSleepHelper {
                 exit(EXIT_FAILURE)
             }
         } else {
-            fputs("Usage: CodexQuotaSleepHelper --install <uid> | --run\n", stderr)
+            fputs("Usage: CodexQuotaSleepHelper --install <uid> | --run | --check-release-idle\n", stderr)
             exit(EXIT_FAILURE)
         }
+    }
+
+    @MainActor
+    private static func start(_ service: SleepLeaseService) {
+        service.evaluate()
+        let timer = Timer.scheduledTimer(withTimeInterval: Configuration.interval, repeats: true) { _ in
+            MainActor.assumeIsolated { service.evaluate() }
+        }
+        timer.tolerance = Configuration.tolerance
+    }
+
+    @MainActor
+    private static func checkReleaseIdle() {
+        let parent = ProcessInfo.processInfo.environment["TMPDIR"] ?? FileManager.default.temporaryDirectory.path
+        guard parent.hasPrefix("/") else { exit(EXIT_FAILURE) }
+        let temporary = URL(fileURLWithPath: parent).resolvingSymlinksInPath()
+        guard !temporary.path.hasPrefix(Configuration.root) else { exit(EXIT_FAILURE) }
+        let path = temporary.appendingPathComponent("CodexQuotaSleepIdle-\(UUID().uuidString)").path
+        guard mkdir(path, 0o700) == 0 else { exit(EXIT_FAILURE) }
+        // Let the sampler finish early, and bound the lifetime if it goes away.
+        signal(SIGTERM, SIG_IGN)
+        let stop = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        stop.setEventHandler { CFRunLoopStop(CFRunLoopGetMain()) }
+        stop.activate()
+        defer { stop.cancel() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 150) { CFRunLoopStop(CFRunLoopGetMain()) }
+        start(SleepLeaseService(idleDirectory: path))
+        CFRunLoopRun()
+        guard rmdir(path) == 0 else { exit(EXIT_FAILURE) }
     }
 }
 
@@ -98,50 +128,146 @@ private enum Installer {
     }
 }
 
-private final class SleepLeaseService: @unchecked Sendable {
+/// A directory change is only a hint to run the full reconciliation. The app
+/// atomically replaces the lease, so watching its original inode misses renewals.
+@MainActor
+final class LeaseDirectoryMonitor {
+    private var sources: [UInt32: DispatchSourceFileSystemObject] = [:]
+    private var pending = false
+    private let reconcile: @MainActor () -> Void
+
+    init(reconcile: @escaping @MainActor () -> Void) {
+        self.reconcile = reconcile
+    }
+
+    @discardableResult
+    func watch(directory: String, uid: UInt32) -> Bool {
+        if sources[uid] != nil { return true }
+        let fd = open(directory, O_EVTONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == uid, info.st_mode & 0o7777 == 0o700 else {
+            close(fd)
+            return false
+        }
+        let invalid: DispatchSource.FileSystemEvent = [.delete, .rename, .revoke]
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: invalid.union(.write), queue: .main
+        )
+        source.setCancelHandler { close(fd) }
+        // Cover writes between the initial read and asynchronous registration.
+        source.setRegistrationHandler { [weak self] in self?.schedule() }
+        source.setEventHandler { [weak self] in
+            guard let self, let current = self.sources[uid] else { return }
+            if !current.data.isDisjoint(with: invalid) {
+                self.sources.removeValue(forKey: uid)?.cancel()
+            }
+            self.schedule()
+        }
+        sources[uid] = source
+        source.activate()
+        return true
+    }
+
+    fileprivate func schedule() {
+        guard !pending else { return }
+        pending = true
+        // Coalesce the temporary write, rename and permission change. Never
+        // push the deadline back in response to a second write.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self else { return }
+            self.pending = false
+            self.reconcile()
+        }
+    }
+
+    func stop() {
+        for source in sources.values { source.cancel() }
+        sources.removeAll()
+    }
+}
+
+@MainActor
+private final class SleepLeaseService {
+    private lazy var monitor = LeaseDirectoryMonitor { [weak self] in self?.evaluate() }
     private var isApplying = false
+    private var needsRecheck = false
+    private var reconciler = TaskSleepLeaseReconciler()
+
+    private let idleDirectory: String?
+
+    init(idleDirectory: String? = nil) {
+        self.idleDirectory = idleDirectory
+    }
 
     func evaluate() {
-        guard !isApplying else { return }
+        // Process.waitUntilExit can re-enter the run loop. Retain one wakeup
+        // for changes that arrive while a previous command is still running.
+        guard !isApplying else {
+            needsRecheck = true
+            return
+        }
         isApplying = true
-        defer { isApplying = false }
+        defer {
+            isApplying = false
+            if needsRecheck {
+                needsRecheck = false
+                monitor.schedule()
+            }
+        }
 
         do {
-            guard try validRootDirectory() else { return }
-            let journal = try readJournal()
+            let journal: Journal?
+            if let idleDirectory {
+                guard try isSafeDirectory(idleDirectory, owner: getuid(), mode: 0o700) else {
+                    throw HelperError.unsafePath
+                }
+                journal = nil
+            } else {
+                guard try validRootDirectory() else { throw HelperError.unsafePath }
+                journal = try readJournal()
+            }
             let leases = try liveLeases()
-            switch TaskSleepLeasePolicy.decision(
+            try reconciler.reconcile(
                 validLeases: leases,
-                hasJournal: journal != nil
-            ) {
-            case .noChange:
-                break
-            case let .setSleepDisabled(active) where !leases.isEmpty:
-                guard let lease = leases.max(by: { $0.scannedAt < $1.scannedAt }) else { return }
+                hasJournal: journal != nil,
+                statusMatches: statusMatches
+            ) { active in
+                // A probe must never execute a power command or publish receipts.
+                guard idleDirectory == nil else { throw HelperError.commandFailed }
+                guard let lease = leases.max(by: { $0.scannedAt < $1.scannedAt }) else {
+                    guard let journal else { throw HelperError.commandFailed }
+                    _ = try setSleepDisabled(journal.restoreSleepDisabled)
+                    try FileManager.default.removeItem(atPath: Configuration.journal)
+                    return
+                }
                 if journal == nil {
                     try writeJournal(Journal(uid: lease.uid, restoreSleepDisabled: lease.restoreSleepDisabled))
                 }
-                // This is a system-wide setting. A newer monitoring lease from
-                // another logged-in user must not turn sleep back on while any
-                // valid lease still represents an active Codex task.
-                let actual = try setSleepDisabled(active)
+                // The setting and the confirmed state are global across users.
+                guard try setSleepDisabled(active) == active else { throw HelperError.commandFailed }
                 for currentLease in leases {
-                    try writeStatus(for: currentLease, active: active, sleepDisabled: actual, success: true)
+                    try writeStatus(for: currentLease, active: active)
                 }
-            case .setSleepDisabled(false):
-                guard let journal else { return }
-                _ = try setSleepDisabled(journal.restoreSleepDisabled)
-                try FileManager.default.removeItem(atPath: Configuration.journal)
-            case .setSleepDisabled(true):
-                throw HelperError.commandFailed
+            }
+            if idleDirectory != nil {
+                try FileHandle.standardOutput.write(contentsOf: Data("idle-tick\n".utf8))
             }
         } catch {
+            if idleDirectory != nil {
+                fputs("CodexQuotaSleepHelper idle check failed: \(error)\n", stderr)
+                exit(EXIT_FAILURE)
+            }
+            reconciler = TaskSleepLeaseReconciler()
             fputs("CodexQuotaSleepHelper recovery error: \(error)\n", stderr)
         }
     }
 
     private func liveLeases() throws -> [TaskSleepLease] {
-        let entries = try FileManager.default.contentsOfDirectory(atPath: Configuration.root)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: idleDirectory ?? Configuration.root)
+        // Reject any unexpected input before looking up a UID or reading a real lease.
+        guard idleDirectory == nil || entries.isEmpty else { throw HelperError.unsafePath }
         let now = Int64(Date().timeIntervalSince1970)
         var candidates: [TaskSleepLease] = []
         for entry in entries {
@@ -161,6 +287,9 @@ private final class SleepLeaseService: @unchecked Sendable {
     private func readLease(for uid: UInt32) throws -> TaskSleepLease? {
         let directory = userDirectory(for: uid)
         guard try isSafeDirectory(directory, owner: uid, mode: 0o700) else { return nil }
+        // Watch even when there is no lease yet. The timer also covers failed
+        // registrations, dropped events, expiry, and owner death without writes.
+        monitor.watch(directory: directory, uid: uid)
         let path = directory + "/lease"
         guard let data = try secureRegularFile(path, owner: uid, maximumSize: 160) else { return nil }
         return TaskSleepLease.decode(data)
@@ -183,10 +312,20 @@ private final class SleepLeaseService: @unchecked Sendable {
         guard rename(pending.path, destination.path) == 0 else { throw HelperError.unsafePath }
     }
 
-    private func writeStatus(for lease: TaskSleepLease, active: Bool, sleepDisabled: Bool, success: Bool) throws {
+    private func confirmedStatus(for lease: TaskSleepLease, active: Bool) -> Data {
+        let flag = active ? 1 : 0
+        return Data("1\n\(lease.ownerPID)\n\(lease.scannedAt)\n\(flag)\n\(flag)\n1\n".utf8)
+    }
+
+    private func statusMatches(_ lease: TaskSleepLease, active: Bool) throws -> Bool {
         let path = Configuration.root + "/status-\(lease.uid)"
-        let data = Data("1\n\(lease.ownerPID)\n\(lease.scannedAt)\n\(active ? 1 : 0)\n\(sleepDisabled ? 1 : 0)\n\(success ? 1 : 0)\n".utf8)
-        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        let data = try secureRegularFile(path, owner: 0, maximumSize: 64, requiredMode: 0o644)
+        return data == confirmedStatus(for: lease, active: active)
+    }
+
+    private func writeStatus(for lease: TaskSleepLease, active: Bool) throws {
+        let path = Configuration.root + "/status-\(lease.uid)"
+        try confirmedStatus(for: lease, active: active).write(to: URL(fileURLWithPath: path), options: .atomic)
         try setOwnerAndMode(path, owner: 0, mode: 0o644)
     }
 
@@ -261,7 +400,8 @@ private func isSafeDirectory(_ path: String, owner: UInt32, mode: mode_t) throws
 private func secureRegularFile(
     _ path: String,
     owner: UInt32,
-    maximumSize: Int
+    maximumSize: Int,
+    requiredMode: mode_t? = nil
 ) throws -> Data? {
     let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     guard descriptor >= 0 else { return nil }
@@ -271,7 +411,7 @@ private func secureRegularFile(
         fstat(descriptor, &info) == 0,
         (info.st_mode & S_IFMT) == S_IFREG,
         info.st_uid == owner,
-        (info.st_mode & 0o077) == 0,
+        requiredMode.map({ (info.st_mode & 0o7777) == $0 }) ?? ((info.st_mode & 0o077) == 0),
         info.st_size >= 0,
         info.st_size <= maximumSize
     else { return nil }

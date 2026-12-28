@@ -103,3 +103,40 @@ public enum TaskSleepLeasePolicy {
         return .setSleepDisabled(validLeases.contains(where: \.hasRunningTasks))
     }
 }
+
+/// The helper must validate leases, owners and the recovery journal on every
+/// tick. Only a successful system check and all matching receipts are reusable.
+package struct TaskSleepLeaseReconciler {
+    private var confirmed: (leases: [TaskSleepLease], at: ContinuousClock.Instant)?
+
+    package init() {}
+
+    package mutating func reconcile(
+        validLeases: [TaskSleepLease],
+        hasJournal: Bool,
+        now: ContinuousClock.Instant = .now,
+        statusMatches: (TaskSleepLease, Bool) throws -> Bool,
+        applyAndAcknowledge: (Bool) throws -> Void
+    ) rethrows {
+        let previous = confirmed
+        confirmed = nil
+        guard case let .setSleepDisabled(active) = TaskSleepLeasePolicy.decision(
+            validLeases: validLeases, hasJournal: hasJournal
+        ) else { return }
+
+        // There is one lease path per UID. Directory enumeration order can vary.
+        let leases = validLeases.sorted { $0.uid < $1.uid }
+        if !leases.isEmpty, hasJournal, let previous, leases == previous.leases,
+           previous.at <= now, previous.at.duration(to: now) < .seconds(30),
+           try leases.allSatisfy({ try statusMatches($0, active) }) {
+            confirmed = previous
+            return
+        }
+
+        // A failed command or a partial write must never suppress a retry.
+        try applyAndAcknowledge(active)
+        if !leases.isEmpty {
+            confirmed = (leases, now)
+        }
+    }
+}

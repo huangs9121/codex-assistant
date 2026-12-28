@@ -31,6 +31,16 @@ if [[ -n "${CODEX_QUOTA_SDK:-}" ]]; then
 fi
 swift run "${SWIFT_FLAGS[@]}" CodexQuotaCoreTests
 swift test "${SWIFT_FLAGS[@]}"
+# Run in a fresh process so the peak memory budget covers the scanner alone.
+(
+    probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/quota-energy.XXXXXXXX")"
+    trap 'rm -rf "$probe_dir"' EXIT
+    set -- -O -swift-version 6 -D SCANNER_ENERGY_CHECKS
+    if [[ -n "${CODEX_QUOTA_SDK:-}" ]]; then set -- "$@" -sdk "$CODEX_QUOTA_SDK"; fi
+    swiftc "$@" "$PACKAGE_ROOT/Sources/CodexQuotaCore/CodexDesktopSessionScanner.swift" \
+        "$PACKAGE_ROOT/Tests/ScannerEnergyChecks.swift" -o "$probe_dir/scan"
+    "$probe_dir/scan"
+)
 if [[ "${1:-}" == "--test-only" ]]; then
     exit 0
 fi

@@ -7,7 +7,7 @@ import SwiftUI
 final class NotchPresentation: ObservableObject {
     /// Drives the island's size; changed inside a spring so the outline grows out of the notch.
     @Published var expanded = false
-    /// The daily panel is built once and then kept, hidden while the island is collapsed.
+    /// Keep the daily panel mounted through the closing animation, then release it.
     @Published var contentMounted = false
     @Published var contentVisible = false
     @Published var neckHeight: CGFloat = 32
@@ -467,8 +467,11 @@ private enum ProviderGlyph {
 }
 
 private struct ChenshouMark: View {
+    @MainActor private static let mark = Bundle.main.url(forResource: "chenshou-mark", withExtension: "png")
+        .flatMap(NSImage.init(contentsOf:))
+
     var body: some View {
-        if let url = Bundle.main.url(forResource: "chenshou-mark", withExtension: "png"), let image = NSImage(contentsOf: url) {
+        if let image = Self.mark {
             Image(nsImage: image).resizable().scaledToFit()
         } else { Image(systemName: "circle.lefthalf.filled").resizable().scaledToFit() }
     }

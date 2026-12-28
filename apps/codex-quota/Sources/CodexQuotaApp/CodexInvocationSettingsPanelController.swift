@@ -12,12 +12,11 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
     private let onGestureSaved: () -> Void
     private let onPermissionRefresh: () -> Void
     private var rules: [KeyMappingRule] = []
-    private let table = NSTableView()
+    let table = NSTableView()
     private lazy var remove = HelpButton(image: NSImage(systemSymbolName: "minus", accessibilityDescription: text.removeKeyMapping) ?? NSImage(), target: self, action: #selector(removeRule))
     private let rulesScrollView = NSScrollView()
     private let enabledButton = HelpButton(checkboxWithTitle: "", target: nil, action: nil)
     private let permissionLabel = NSTextField(wrappingLabelWithString: "")
-    private var permissionTimer: Timer?
     private var recording: (row: Int, source: Bool)?
     private var monitor: Any?
     private var recordingTimer: Timer?
@@ -50,11 +49,8 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
     func didBecomeVisible() {
         rules = DoubleCommandTapController.loadRules(from: defaults)
         table.reloadData(); refreshPermissionStatus(); adjustRuleColumns()
-        permissionTimer?.invalidate()
-        let timer = Timer(timeInterval: 2, target: self, selector: #selector(refreshPermissionStatus), userInfo: nil, repeats: true)
-        RunLoop.main.add(timer, forMode: .common); permissionTimer = timer
     }
-    func didHide() { stopRecording(); closeManual(); permissionTimer?.invalidate(); permissionTimer = nil }
+    func didHide() { stopRecording(); closeManual() }
     func hostWindowDidResignKey() { if manualPanel == nil { stopRecording() } }
 
     private func makeContentView() -> NSView {
@@ -215,8 +211,11 @@ final class CodexInvocationSettingsPanelController: NSObject, NSTableViewDataSou
         DoubleCommandTapController.saveRules(rules, to: defaults)
         controller.reloadGesture(); onGestureSaved(); onPermissionRefresh()
     }
-    @objc private func refreshPermissionStatus() {
+    private func refreshPermissionStatus() {
         onPermissionRefresh()
+        updatePermissionLabel()
+    }
+    func updatePermissionLabel() {
         enabledButton.state = controller.isEnabled ? .on : .off
         permissionLabel.stringValue = text.keyMappingPermissionSummary(
             inputMonitoringAuthorized: controller.isInputMonitoringTrusted,

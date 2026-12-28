@@ -24,7 +24,10 @@ final class NotchPanelController {
     private var availableScreens: [NSScreen] = []
     var onDisplaysChanged: (() -> Void)?
     private let presentation = NotchPresentation()
-    private let panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private let text: AppText
+    private let actions: NotchActions
+    var onExpand: (() -> Void)?
+    private lazy var panel = makePanel()
     private var hosting: NSHostingView<NotchPanelView>!
     private var globalMonitor: Any?
     private var localMonitor: Any?
@@ -42,6 +45,41 @@ final class NotchPanelController {
     init(model: StatusPanelModel, text: AppText, actions: NotchActions, defaults: UserDefaults = .standard) {
         self.model = model
         preferences = DisplayPreferences(defaults: defaults)
+        self.text = text
+        self.actions = actions
+        model.onIslandContentChange = { [weak self] in self?.resizeForContent() }
+        refreshDisplayInventory()
+        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshDisplayInventory()
+                self.updateScreen()
+                self.onDisplaysChanged?()
+            }
+        }
+        menuObservers = [
+            NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.enabled else { return }
+                    self.lockedOpen = true
+                    self.hoverWork?.cancel()
+                }
+            },
+            NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.lockedOpen = false
+                    guard self.enabled else { return }
+                    self.hover(self.visibleIslandContainsMouse(), force: true)
+                }
+            }
+        ]
+    }
+
+    // Display preferences are also queried from settings in menu-bar mode.
+    // Only allocate the window and its SwiftUI tree for an enabled island.
+    private func makePanel() -> IslandPanel {
+        let panel = IslandPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = "趁手 · 灵动岛"
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -57,39 +95,20 @@ final class NotchPanelController {
             open: { [weak self] in self?.openFromClick() }, hover: { [weak self] inside in self?.hover(inside) }))
         hosting.sizingOptions = []
         panel.contentView = hosting
-        model.onIslandContentChange = { [weak self] in self?.resizeForContent() }
-        refreshDisplayInventory()
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.refreshDisplayInventory()
-                self.updateScreen()
-                self.onDisplaysChanged?()
-            }
-        }
-        menuObservers = [
-            NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.lockedOpen = true; self?.hoverWork?.cancel() }
-            },
-            NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.lockedOpen = false
-                    self.hover(self.visibleIslandContainsMouse(), force: true)
-                }
-            }
-        ]
+        return panel
     }
 
     func setEnabled(_ value: Bool, expand: Bool = false) {
+        guard value || enabled else { return }
         enabled = value
         if value {
             refreshDisplayInventory()
             updateScreen()
             installMonitors()
-            if expand { self.expand() } else { prepareContent() }
+            if expand { self.expand() }
         } else {
             animationGeneration += 1
+            lockedOpen = false
             hoverWork?.cancel()
             hoverWork = nil
             isHovering = false
@@ -114,20 +133,12 @@ final class NotchPanelController {
     private static let openSpring = Animation.spring(response: 0.4, dampingFraction: 0.9)
     private static let closeSpring = Animation.spring(response: 0.32, dampingFraction: 1)
 
-    /// Builds the open panel once, hidden, so opening never waits for its first layout.
-    private func prepareContent() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, enabled, !presentation.contentMounted else { return }
-            presentation.panelHeight = openHeight()
-            presentation.contentMounted = true
-        }
-    }
-
     func expand(byHover: Bool = false) {
         guard enabled, !isExpanded else { return }
         openedByHover = byHover
         hoverWork?.cancel()
         isExpanded = true
+        onExpand?()
         animationGeneration += 1
         let generation = animationGeneration
         model.tick()
@@ -161,6 +172,7 @@ final class NotchPanelController {
         let finish: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, generation == animationGeneration, !isExpanded else { return }
             panel.resignKey()
+            presentation.contentMounted = false
         }
         guard !reduceMotion else {
             presentation.contentVisible = false
@@ -258,6 +270,7 @@ final class NotchPanelController {
         withTransaction(transaction) {
             presentation.expanded = false
             presentation.contentVisible = false
+            presentation.contentMounted = false
         }
         panel.resignKey()
     }
@@ -304,6 +317,7 @@ final class NotchPanelController {
         withAnimation(reduceMotion ? nil : Self.closeSpring) { presentation.panelHeight = height }
     }
     private func visibleIslandContainsMouse() -> Bool {
+        guard enabled else { return false }
         let mouse = NSEvent.mouseLocation
         let location = CGPoint(x: mouse.x - panel.frame.minX, y: panel.frame.maxY - mouse.y)
         let outline = IslandShape(neckWidth: presentation.neckWidth, neckHeight: presentation.neckHeight)
@@ -351,6 +365,7 @@ final class NotchPanelController {
     var verificationFrame: NSRect { panel.frame }
 
     func snapshot(to path: String) throws {
+        _ = panel
         hosting.layoutSubtreeIfNeeded()
         guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
         hosting.cacheDisplay(in: hosting.bounds, to: bitmap)

@@ -7,13 +7,18 @@
 校验 releases/latest 是否就是 version.env 中的版本，以及旧版客户端
 发现、校验、下载该版本所需的全部条件。全部输出 PASS 才算通过。
 """
-import tempfile
-import plistlib
+import argparse
 import hashlib
+import http.client
 import json
+import plistlib
 import re
+import socket
+import ssl
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -21,8 +26,32 @@ ROOT = Path(__file__).resolve().parents[3]
 env = (ROOT / "apps/codex-quota/Scripts/version.env").read_text()
 current = re.search(r"APP_VERSION=([\d.]+)", env).group(1)
 expected_tag = f"v{current}"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--expected-sha256", help="发版前实测 ZIP 的 SHA-256")
+parser.add_argument("--expected-build", default=re.search(r"BUILD_NUMBER=([0-9]+)", env).group(1))
+args = parser.parse_args()
 
 RELEASES_URL = "https://api.github.com/repos/huangs9121/codex-assistant/releases"
+
+
+def download(request, timeout=15, limit=None):
+    """Only retry interrupted GETs and transient gateway errors, never validation failures."""
+    for delay in (1, 2, 0):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                data = response.read(limit)
+                declared = response.headers.get("Content-Length")
+                if declared and len(data) < int(declared) and (limit is None or len(data) < limit):
+                    raise http.client.IncompleteRead(data)
+                return data
+        except (OSError, http.client.IncompleteRead) as error:
+            transient = isinstance(getattr(error, "reason", error), (
+                TimeoutError, socket.timeout, ConnectionError, ssl.SSLEOFError, http.client.IncompleteRead
+            )) or getattr(error, "code", None) in (408, 502, 503, 504)
+            if not delay or not transient:
+                raise
+            print(f"网络读取中断，{delay} 秒后重试", file=sys.stderr)
+            time.sleep(delay)
 
 
 def previous_public_tag():
@@ -35,8 +64,7 @@ def previous_public_tag():
             f"{RELEASES_URL}?per_page=100&page={page}",
             headers={"Accept": "application/vnd.github+json", "User-Agent": f"Codex-Quota-Check/{current}"},
         )
-        with urllib.request.urlopen(request, timeout=15) as response:
-            items = json.load(response)
+        items = json.loads(download(request))
         for item in items:
             tag = item["tag_name"]
             if (not item["draft"] and not item["prerelease"] and item.get("published_at")
@@ -75,8 +103,7 @@ req = urllib.request.Request(
     f"{RELEASES_URL}/latest",
     headers={"Accept": "application/vnd.github+json", "User-Agent": UA},
 )
-with urllib.request.urlopen(req, timeout=15) as response:
-    d = json.load(response)
+d = json.loads(download(req))
 
 tag = d["tag_name"]
 check("latest 即当前版本", tag == expected_tag, f"{tag} (期望 {expected_tag})")
@@ -112,15 +139,18 @@ check(
 )
 if failures:
     finish()
-with urllib.request.urlopen(
+data = download(
     urllib.request.Request(
         a["browser_download_url"],
         headers={"Accept": "application/octet-stream", "User-Agent": UA},
     ),
     timeout=60,
-) as response:
-    data = response.read(a["size"] + 1)
-check("下载 SHA-256 与 digest 一致", hashlib.sha256(data).hexdigest() == digest[7:])
+    limit=a["size"] + 1,
+)
+downloaded_sha256 = hashlib.sha256(data).hexdigest()
+check("下载 SHA-256 与 digest 一致", downloaded_sha256 == digest[7:])
+if args.expected_sha256 is not None:
+    check("下载 SHA-256 与性能验收包一致", downloaded_sha256 == args.expected_sha256, downloaded_sha256)
 check("下载大小与声明一致", len(data) == a["size"], str(len(data)))
 if failures:
     finish()
@@ -145,6 +175,7 @@ with tempfile.TemporaryDirectory(prefix="codex-update-chain-") as temp:
             finish()
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         check("应用版本与 Release 一致", info.get("CFBundleShortVersionString") == current)
+        check("应用构建号一致", info.get("CFBundleVersion") == args.expected_build, str(info.get("CFBundleVersion")))
         check("Bundle ID 正确", info.get("CFBundleIdentifier") == "local.openclaw.codexquota")
         check("应用签名有效", subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True).returncode == 0)
         binary = app / "Contents/MacOS" / info["CFBundleExecutable"]

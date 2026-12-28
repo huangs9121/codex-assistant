@@ -1,5 +1,6 @@
 import CodexQuotaCore
 import Foundation
+import os
 
 struct TaskStatusParserTestCase: Sendable {
     let name: String
@@ -35,6 +36,18 @@ enum TaskStatusParserTests {
         TaskStatusParserTestCase(
             name: "task archive snapshot joins session and last message",
             run: testArchiveSnapshot
+        ),
+        TaskStatusParserTestCase(
+            name: "task polls read exit codes once and skip unnecessary tmux and rollout lookups",
+            run: testTaskPollWork
+        ),
+        TaskStatusParserTestCase(name: "task polls reuse stable archive inputs and discard changed files", run: testArchiveInputCache),
+        TaskStatusParserTestCase(name: "task polls keep tmux and time live and retry unreadable tails", run: testArchiveCacheFreshness),
+        TaskStatusParserTestCase(name: "task polls discard inputs modified while reading", run: testArchiveCacheWriteRace),
+        TaskStatusParserTestCase(name: "task polls bound cached tails to the latest 50 archives", run: testArchiveTailBudget),
+        TaskStatusParserTestCase(
+            name: "task polls share a single rollout walk and tmux probe across unfinished archives",
+            run: testSharedTaskLookups
         ),
         TaskStatusParserTestCase(
             name: "task sidecar name takes priority and cleans dashed date",
@@ -107,8 +120,11 @@ enum TaskStatusParserTests {
             name: "Codex desktop scanner rebuilds after truncation and atomic replacement",
             run: testDesktopSessionFileReplacement
         ),
+        TaskStatusParserTestCase(name: "Codex handles split markers and retracts invalid EOF", run: testLifecycleBlockBoundary),
+        TaskStatusParserTestCase(name: "Codex preserves long lifecycle events across giant noise", run: testOversizedLifecycleAndNoise),
+        TaskStatusParserTestCase(name: "Codex detects equal size and mtime rewrites", run: testSameLengthSameDateOverwrite),
         TaskStatusParserTestCase(
-            name: "Codex desktop scanner keeps unchanged history beyond cursor capacity",
+            name: "Codex desktop scanner keeps unchanged history in stable order",
             run: testDesktopSessionLargeHistoryCache
         ),
         TaskStatusParserTestCase(
@@ -267,6 +283,199 @@ enum TaskStatusParserTests {
                 && task.exitCode == 0
                 && task.endedAt != nil
                 && task.lastMessage == "Finished successfully."
+        }
+    }
+
+    private static func testTaskPollWork() -> Bool {
+        withTemporaryDirectories { tasks, sessions in
+            let events = tasks.appendingPathComponent("20260731-101747-events.jsonl")
+            let run = tasks.appendingPathComponent("20260731-101747-run.log")
+            let eventEnd = date("2026-07-31 10:20:00")
+            let runEnd = eventEnd.addingTimeInterval(60)
+            let tmuxCalls = OSAllocatedUnfairLock(initialState: 0)
+            let reads = OSAllocatedUnfairLock(initialState: [String: Int]())
+            var parser = TaskStatusParser(
+                tasksDirectory: tasks, workingDirectory: tasks.deletingLastPathComponent(),
+                codexSessionsDirectory: sessions, timeZone: shanghai,
+                tmuxStatusProvider: { _ in tmuxCalls.withLock { $0 += 1 }; return true }
+            )
+            let read = parser.readLogTail
+            parser.readLogTail = { url in
+                reads.withLock { $0[url.lastPathComponent, default: 0] += 1 }
+                return read(url)
+            }
+            parser.enumerateRollouts = { _, _ in
+                reads.withLock { $0["rollouts", default: 0] += 1 }
+                return nil
+            }
+            guard write("2026-07-31 10:17:47 \(sessionUUID) status status\n",
+                        to: tasks.appendingPathComponent("sessions.log")),
+                  parser.snapshots().isEmpty,
+                  write("started\n", to: events), setModificationDate(eventEnd, for: events),
+                  write("exit code: 7\n", to: run), setModificationDate(runEnd, for: run),
+                  let first = parser.snapshots().first, first.sessionUUID == sessionUUID,
+                  first.status == .failed, first.exitCode == 7, first.endedAt == runEnd,
+                  append("EXIT_CODE=0\n", to: events), setModificationDate(eventEnd, for: events),
+                  let second = parser.snapshots().first, second.status == .done,
+                  second.exitCode == 0, second.endedAt == eventEnd else { return false }
+            return reads.withLock { $0 } == [events.lastPathComponent: 2, run.lastPathComponent: 1]
+                && tmuxCalls.withLock { $0 } == 0
+        }
+    }
+
+    private static func testArchiveInputCache() -> Bool {
+        withTemporaryDirectories { tasks, sessions in
+            let id = "20260731-101747"
+            let events = tasks.appendingPathComponent("\(id)-events.jsonl")
+            let run = tasks.appendingPathComponent("\(id)-run.log")
+            let brief = tasks.appendingPathComponent("\(id)-events.brief")
+            let message = tasks.appendingPathComponent("\(id)-last-message.md")
+            let index = tasks.appendingPathComponent("sessions.log")
+            let end = date("2026-07-31 10:20:00")
+            var parser = makeParser(tasks: tasks, sessions: sessions)
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            let tail = parser.readLogTail
+            parser.readLogTail = { url in
+                reads.withLock { $0 += 1 }
+                return tail(url)
+            }
+            guard write("2026-07-31 10:17:47 \(sessionUUID) status status\n", to: index),
+                  write("started\n", to: events),
+                  write("user\n# first\nexit code: 1\n", to: run), setModificationDate(end, for: run),
+                  write("one", to: message), setModificationDate(end, for: message),
+                  let first = parser.snapshots().first, first.exitCode == 1, first.taskName == "first",
+                  first.sessionUUID == sessionUUID, first.lastMessage == "one",
+                  parser.snapshots() == [first], reads.withLock({ $0 }) == 2 else { return false }
+
+            // Rewrite in place, preserving inode, size and mtime.
+            do {
+                let handle = try FileHandle(forWritingTo: run)
+                defer { try? handle.close() }
+                try handle.write(contentsOf: Data("user\n# other\nexit code: 0\n".utf8))
+            } catch { return false }
+            guard setModificationDate(end, for: run),
+                  replaceAtomically("two", at: message), setModificationDate(end, for: message),
+                  let changed = parser.snapshots().first, changed.status == .done,
+                  changed.taskName == "other", changed.lastMessage == "two", changed.endedAt == end,
+                  reads.withLock({ $0 }) == 3,
+                  replaceAtomically("user\n# third\nexit code: 2\n", at: run), setModificationDate(end, for: run),
+                  write("/tmp/override.md", to: brief),
+                  let replaced = parser.snapshots().first, replaced.exitCode == 2, replaced.taskName == "override",
+                  reads.withLock({ $0 }) == 4,
+                  append("EXIT_CODE=0\n", to: events),
+                  write("/tmp/updated.md", to: brief),
+                  replaceAtomically("2026-07-31 10:17:47 \(sessionUUID) resume /tmp/fallback.md\n", at: index),
+                  let finished = parser.snapshots().first else { return false }
+            return finished.status == .done && finished.mode == .resume && finished.taskName == "updated"
+                && reads.withLock { $0 } == 5
+        }
+    }
+
+    private static func testArchiveCacheFreshness() -> Bool {
+        withTemporaryDirectories { tasks, sessions in
+            let events = tasks.appendingPathComponent("20260731-101747-events.jsonl")
+            let end = date("2026-07-31 10:20:00")
+            let probes = OSAllocatedUnfairLock(initialState: 0)
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            var parser = TaskStatusParser(
+                tasksDirectory: tasks, workingDirectory: tasks.deletingLastPathComponent(),
+                codexSessionsDirectory: sessions, timeZone: shanghai,
+                tmuxStatusProvider: { _ in probes.withLock { $0 += 1; return $0 == 1 } }
+            )
+            let tail = parser.readLogTail
+            parser.readLogTail = { url in
+                let attempt = reads.withLock { $0 += 1; return $0 }
+                return attempt == 1 ? nil : tail(url)
+            }
+            guard write("started\n", to: events), setModificationDate(end, for: events),
+                  parser.snapshots(now: end).first?.status == .running,
+                  parser.snapshots(now: end).first?.status == .failed,
+                  parser.snapshots(now: end.addingTimeInterval(600)).first?.status == .failed,
+                  let stale = parser.snapshots(now: end.addingTimeInterval(601)).first,
+                  stale.status == .interrupted, stale.endedAt == end,
+                  probes.withLock({ $0 }) == 4, reads.withLock({ $0 }) == 2 else { return false }
+            return append("EXIT_CODE=0\n", to: events) && parser.snapshots().first?.status == .done
+                && probes.withLock { $0 } == 4 && reads.withLock { $0 } == 3
+        }
+    }
+
+    private static func testArchiveCacheWriteRace() -> Bool {
+        withTemporaryDirectories { tasks, sessions in
+            let events = tasks.appendingPathComponent("20260731-101747-events.jsonl")
+            guard write("EXIT_CODE=1\n", to: events) else { return false }
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            var parser = makeParser(tasks: tasks, sessions: sessions)
+            let tail = parser.readLogTail
+            parser.readLogTail = { url in
+                let result = tail(url)
+                if reads.withLock({ $0 += 1; return $0 == 1 }) {
+                    guard replaceAtomically("EXIT_CODE=0\n", at: url) else { return nil }
+                }
+                return result
+            }
+            return parser.snapshots().first?.status == .failed
+                && parser.snapshots().first?.status == .done
+                && parser.snapshots().first?.status == .done
+                && reads.withLock { $0 } == 2
+        }
+    }
+
+    private static func testArchiveTailBudget() -> Bool {
+        withTemporaryDirectories { tasks, sessions in
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            var parser = makeParser(tasks: tasks, sessions: sessions)
+            let tail = parser.readLogTail
+            parser.readLogTail = { url in
+                reads.withLock { $0 += 1 }
+                return tail(url)
+            }
+            func run(_ index: Int) -> URL {
+                tasks.appendingPathComponent(String(format: "20260731-1017%02d-run.log", index))
+            }
+            for index in 0..<50 {
+                guard write("user\nsample\nexit code: 0\n", to: run(index)) else { return false }
+            }
+            let first = parser.snapshots()
+            guard first.count == 50, first.last?.id == "20260731-101700",
+                  first.allSatisfy({ $0.status == .done && $0.taskName == "sample" }),
+                  parser.snapshots() == first, reads.withLock({ $0 }) == 50,
+                  write("user\nnew\nexit code: 0\n", to: run(50)),
+                  parser.snapshots().last?.id == "20260731-101701", reads.withLock({ $0 }) == 51,
+                  (try? FileManager.default.removeItem(at: run(50))) != nil else { return false }
+            // The unchanged file at index 0 fell out of the previous poll and must be read again.
+            return parser.snapshots() == first && reads.withLock { $0 } == 52
+        }
+    }
+
+    private static func testSharedTaskLookups() -> Bool {
+        withTemporaryDirectories { tasks, sessions in
+            let now = date("2026-07-31 12:00:00")
+            let tmuxCalls = OSAllocatedUnfairLock(initialState: 0)
+            let walks = OSAllocatedUnfairLock(initialState: 0)
+            var parser = TaskStatusParser(
+                tasksDirectory: tasks, workingDirectory: tasks.deletingLastPathComponent(),
+                codexSessionsDirectory: sessions, timeZone: shanghai,
+                tmuxStatusProvider: { _ in tmuxCalls.withLock { $0 += 1 }; return true }
+            )
+            let enumerate = parser.enumerateRollouts
+            parser.enumerateRollouts = { root, keys in
+                walks.withLock { $0 += 1 }
+                return enumerate(root, keys)
+            }
+            let ids = [sessionUUID, "019fb5f6-40d1-7383-ac0d-48b797170e08"]
+            for (index, hour) in ["12", "11"].enumerated() {
+                let events = tasks.appendingPathComponent("20260731-\(hour)0000-events.jsonl")
+                let rollout = sessions.appendingPathComponent(
+                    "rollout-2026-07-31T\(hour)-00-00-\(ids[index]).jsonl"
+                )
+                let modified = now.addingTimeInterval(-3600 * Double(index))
+                guard write("started\n", to: events), setModificationDate(modified, for: events),
+                      write("{}\n", to: rollout), setModificationDate(modified, for: rollout)
+                else { return false }
+            }
+            let tasks = parser.snapshots(now: now)
+            return tasks.compactMap(\.sessionUUID) == ids && tasks.map(\.status) == [.running, .failed]
+                && walks.withLock { $0 } == 1 && tmuxCalls.withLock { $0 } == 1
         }
     }
 
@@ -1084,6 +1293,79 @@ enum TaskStatusParserTests {
         }
     }
 
+    private static func testLifecycleBlockBoundary() -> Bool {
+        withTemporaryDirectories { _, sessions in
+            let file = sessions.appendingPathComponent("rollout-block.jsonl")
+            let meta = desktopSessionMeta(id: sessionUUID, originator: "codex_work_desktop")
+            let start = #"{"payload":{"type":"task_started","turn_id":"中文","started_at":1234}}"#
+            let abort = #"{"timestamp":"2026-07-31T02:22:00Z","payload":{"type":"turn_aborted","turn_id":"中文"}}"#
+            let scanner = CodexDesktopSessionScanner(sessionsDirectory: sessions)
+            func row() -> CodexDesktopThreadSnapshot? {
+                scanner.candidateSnapshots(since: .distantPast).first
+            }
+            // Split the marker between reverse blocks, then split another one
+            // between polls. A malformed extension must undo only the EOF view.
+            let suffix = start.components(separatedBy: "task_")[1]
+            let padding = String(repeating: "x", count: 256 * 1024 - suffix.utf8.count - 1)
+            guard write(meta + "\n" + start + "\n" + padding, to: file),
+                  row()?.startedAt == Date(timeIntervalSince1970: 1234),
+                  row()?.status == .running,
+                  append("\n" + String(abort.prefix(while: { $0 != "u" })), to: file),
+                  row()?.status == .running,
+                  append(String(abort.drop(while: { $0 != "u" })), to: file),
+                  row()?.status == .ended,
+                  append("invalid", to: file), row()?.status == .running,
+                  append("\n" + abort, to: file), row()?.status == .ended else { return false }
+            return row()?.lastActiveAt == date("2026-07-31 10:22:00")
+        }
+    }
+
+    private static func testOversizedLifecycleAndNoise() -> Bool {
+        withTemporaryDirectories { _, sessions in
+            let file = sessions.appendingPathComponent("rollout-long.jsonl")
+            let meta = desktopSessionMeta(id: sessionUUID, originator: "codex_work_desktop")
+            let start = #"{"payload":{"type":"task_started","turn_id":"long","started_at":5678}}"#
+            let blob = String(repeating: "x", count: 1_200_000)
+            let noise = #"{"payload":{"type":"item_completed","text":""# + blob
+            let end = #"{"payload":{"type":"task_complete","turn_id":"long","last_agent_message":""# + blob + #""}}"#
+            let scanner = CodexDesktopSessionScanner(sessionsDirectory: sessions)
+            func row() -> CodexDesktopThreadSnapshot? {
+                scanner.candidateSnapshots(since: .distantPast).first
+            }
+            guard write(meta + "\n" + start + "\n" + noise, to: file),
+                  row()?.status == .running,
+                  append(blob, to: file), row()?.status == .running,
+                  append("\"}}\n" + String(end.dropLast(2)), to: file), row()?.status == .running,
+                  append("}}", to: file), row()?.status == .ended,
+                  row()?.startedAt == Date(timeIntervalSince1970: 5678) else { return false }
+            return row() == CodexDesktopSessionScanner(sessionsDirectory: sessions)
+                .candidateSnapshots(since: .distantPast).first
+        }
+    }
+
+    private static func testSameLengthSameDateOverwrite() -> Bool {
+        withTemporaryDirectories { _, sessions in
+            let file = sessions.appendingPathComponent("rollout-rewrite.jsonl")
+            let index = sessions.deletingLastPathComponent().appendingPathComponent("session_index.jsonl")
+            let meta = desktopSessionMeta(id: "rewrite", originator: "codex_work_desktop")
+            let modified = date("2026-07-31 10:00:00")
+            let scanner = CodexDesktopSessionScanner(sessionsDirectory: sessions)
+            func replace(_ event: String, _ title: String) -> Bool {
+                let json = "{\"payload\":{\"type\":\"\(event)\",\"turn_id\":\"a\"}}"
+                return write(meta + "\n" + json.padding(toLength: 120, withPad: " ", startingAt: 0), to: file)
+                    && write("{\"id\":\"rewrite\",\"thread_name\":\"\(title)\"}", to: index)
+                    && setModificationDate(modified, for: file)
+                    && setModificationDate(modified, for: index)
+            }
+            guard replace("task_started", "first"),
+                  let old = scanner.candidateSnapshots(since: .distantPast).first,
+                  old.title == "first", old.status == .running,
+                  replace("response_item", "after"),
+                  let fresh = scanner.candidateSnapshots(since: .distantPast).first else { return false }
+            return fresh.title == "after" && fresh.status == .unknown
+        }
+    }
+
     private static func testDesktopSessionLargeHistoryCache() -> Bool {
         withTemporaryDirectories { _, sessions in
             let scanner = CodexDesktopSessionScanner(sessionsDirectory: sessions, timeZone: shanghai)
@@ -1103,7 +1385,7 @@ enum TaskStatusParserTests {
             let second = scanner.candidateSnapshots(since: .distantPast)
             guard first.count == count, second.count == count,
                   first.allSatisfy({ $0.status == .unknown }),
-                  Set(first.map(\.id)) == Set(second.map(\.id)) else { return false }
+                  first == second, Set(second.map(\.id)).count == count else { return false }
             let changedID = "history-0"
             let changed = sessions.appendingPathComponent(rolloutURL(id: changedID).lastPathComponent)
             let start = "{\"timestamp\":\"2026-07-31T02:20:00Z\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"new\"}}"

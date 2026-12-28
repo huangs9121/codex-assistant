@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import os
 
 public enum TaskDispatchMode: String, Codable, Equatable, Sendable {
     case sync
@@ -100,6 +102,13 @@ public struct TaskStatusParser: Sendable {
     public let codexSessionsDirectory: URL
     public let timeZone: TimeZone
 
+    private var previousPoll = OSAllocatedUnfairLock(initialState: ParsedInputs())
+    package var readLogTail: @Sendable (URL) -> String? = Self.readTail {
+        didSet { previousPoll = OSAllocatedUnfairLock(initialState: ParsedInputs()) }
+    }
+    package var enumerateRollouts: @Sendable (URL, [URLResourceKey]) -> FileManager.DirectoryEnumerator? = { root, keys in
+        FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+    }
     private let tmuxStatusProvider: @Sendable (String) -> Bool
 
     public init(
@@ -118,18 +127,43 @@ public struct TaskStatusParser: Sendable {
     }
 
     public func snapshots(now: Date = Date()) -> [TaskStatusSnapshot] {
-        let sessionEntries = Self.sessionEntries(
-            from: Self.readTail(
-                tasksDirectory.appendingPathComponent("sessions.log")
-            ) ?? "",
-            timeZone: timeZone
-        )
-        let currentSessionUUID = Self.normalizedUUID(
-            readText(
-                tasksDirectory.appendingPathComponent("current-session")
-            )?.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-        var archives = archiveRecords()
+        // Keep only inputs used by this poll. Don't hold the lock across file
+        // reads, rollout walks or tmux checks. Concurrent polls validate each hit.
+        var next = ParsedInputs(timeZoneID: timeZone.identifier)
+        let saved = previousPoll.withLock { $0 }
+        let previous = saved.timeZoneID == next.timeZoneID ? saved : ParsedInputs()
+        defer { previousPoll.withLock { [next] in $0 = next } }
+
+        func cached<Value: Sendable>(
+            _ url: URL, _ field: WritableKeyPath<ParsedInputs, [URL: ParsedFile<Value>]>,
+            using read: (URL) -> String?, keep: (Value) -> Bool = { _ in true },
+            parse: (String) -> Value?
+        ) -> Value? {
+            let stamp = FileStamp(url)
+            if let saved = previous[keyPath: field][url], saved.stamp == stamp {
+                next[keyPath: field][url] = saved
+                return saved.value
+            }
+            guard let text = read(url) else { return nil }
+            let value = parse(text)
+            // A readable unfinished log has a cacheable nil exit code. Failed
+            // reads and files modified during a read must be retried next time.
+            if let stamp, value.map(keep) != false, FileStamp(url) == stamp {
+                next[keyPath: field][url] = ParsedFile(stamp: stamp, value: value)
+            }
+            return value
+        }
+        func text(_ url: URL, parse: (String) -> String? = { $0 }) -> String? {
+            cached(url, \.text, using: Self.readText, keep: { $0.utf8.count <= 4096 }, parse: parse)
+        }
+
+        let sessionEntries = cached(
+            tasksDirectory.appendingPathComponent("sessions.log"), \.sessions, using: Self.readTail
+        ) { Self.sessionEntries(from: $0, timeZone: timeZone) } ?? []
+        let currentSessionUUID = text(tasksDirectory.appendingPathComponent("current-session")) {
+            Self.normalizedUUID($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        var archives = archiveRecords(knownStarts: previous.starts)
         guard !archives.isEmpty || !sessionEntries.isEmpty else {
             return []
         }
@@ -139,19 +173,30 @@ public struct TaskStatusParser: Sendable {
             archives.removeSubrange(Self.archiveLimit...)
         }
 
-        let unfinishedEventID = archives.first {
-            $0.eventsURL != nil && $0.exitCode == nil
-        }?.id
-        let tmuxSessionName = Self.tmuxSessionName(
-            forWorkingDirectoryPath: workingDirectory.path
-        )
-        let needsTmuxCheck = archives.contains {
-            $0.exitCode == nil && $0.lastLogActivityAt != nil
+        for index in archives.indices {
+            let archive = archives[index]
+            next.starts[archive.id] = archive.startedAt
+            if let url = archive.eventsURL,
+               let code = cached(url, \.exitCodes, using: readLogTail, parse: Self.exitCode(fromEventsContents:)) {
+                archives[index].completion = (code, archive.eventsModificationDate)
+            } else if let url = archive.runLogURL,
+                      let code = cached(url, \.exitCodes, using: readLogTail, parse: Self.exitCode(fromRunLogContents:)) {
+                archives[index].completion = (code, archive.runLogModificationDate)
+            }
         }
+        let unfinishedEventID = archives.first {
+            $0.eventsURL != nil && $0.completion == nil
+        }?.id
+        // Only unfinished event archives depend on tmux. A standalone status
+        // entry is hidden and run logs without events have their own timeout.
+        let needsTmuxCheck = unfinishedEventID != nil && (
+            archives.contains { $0.completion == nil && $0.lastLogActivityAt != nil }
             || sessionEntries.contains { $0.mode == .status }
-        let tmuxIsRunning = needsTmuxCheck
-            && tmuxStatusProvider(tmuxSessionName)
-        let rolloutFiles = rolloutCandidates(
+        )
+        let tmuxIsRunning = needsTmuxCheck && tmuxStatusProvider(
+            Self.tmuxSessionName(forWorkingDirectoryPath: workingDirectory.path)
+        )
+        lazy var rolloutFiles = rolloutCandidates(
             for: archives.compactMap(\.eventsModificationDate)
         )
 
@@ -183,7 +228,7 @@ public struct TaskStatusParser: Sendable {
                 sessionUUID = currentSessionUUID
             }
 
-            let exitCode = archive.exitCode
+            let exitCode = archive.completion?.code
             let status: TaskExecutionStatus
             if let exitCode {
                 status = exitCode == 0 ? .done : .failed
@@ -210,20 +255,16 @@ public struct TaskStatusParser: Sendable {
                     startedAt: archive.startedAt,
                     sessionUUID: sessionUUID,
                     mode: entry?.mode,
-                    taskName: archive.briefURL
-                        .flatMap(readText)
-                        .flatMap(Self.taskName(forBriefPath:))
+                    taskName: archive.briefURL.flatMap { text($0, parse: Self.taskName(forBriefPath:)) }
                         ?? entry.flatMap(Self.taskName)
-                        ?? archive.runLogURL
-                            .flatMap(readText)
-                            .flatMap(Self.taskName(forRunLogContents:)),
+                        ?? archive.runLogURL.flatMap { text($0, parse: Self.taskName(forRunLogContents:)) },
                     isBackgroundTask: isBackground,
                     status: status,
                     exitCode: exitCode,
-                    lastMessage: archive.lastMessageURL.flatMap(readText),
+                    lastMessage: archive.lastMessageURL.flatMap { text($0) },
                     endedAt: status == .interrupted
                         ? archive.lastLogActivityAt
-                        : (status.isTerminal ? archive.completionDate : nil)
+                        : (status.isTerminal ? archive.completion?.date : nil)
                 )
             )
         }
@@ -233,12 +274,6 @@ public struct TaskStatusParser: Sendable {
             guard entry.mode != .status else {
                 continue
             }
-            let isLatestEntry = entry == sessionEntries.max {
-                $0.startedAt < $1.startedAt
-            }
-            let status: TaskExecutionStatus = isLatestEntry
-                && entry.mode == .status
-                && tmuxIsRunning ? .running : .failed
             results.append(
                 TaskStatusSnapshot(
                     id: "session-\(Int(entry.startedAt.timeIntervalSince1970))-\(index)",
@@ -246,8 +281,8 @@ public struct TaskStatusParser: Sendable {
                     sessionUUID: entry.sessionUUID,
                     mode: entry.mode,
                     taskName: Self.taskName(for: entry),
-                    isBackgroundTask: entry.mode == .status,
-                    status: status,
+                    isBackgroundTask: false,
+                    status: .failed,
                     exitCode: nil,
                     lastMessage: nil
                 )
@@ -361,6 +396,43 @@ public struct TaskStatusParser: Sendable {
         return "codex-task-\(prefix)"
     }
 
+    private struct FileStamp: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+        let changedSeconds: Int
+        let changedNanos: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct ParsedFile<Value: Sendable>: Sendable {
+        let stamp: FileStamp
+        let value: Value?
+    }
+
+    // At most one 64 KiB sessions.log tail's parsed rows, current-session,
+    // and the latest 50 archives. Never keep raw logs or large messages.
+    private struct ParsedInputs: Sendable {
+        var timeZoneID: String = ""
+        var starts: [String: Date] = [:]
+        var sessions: [URL: ParsedFile<[TaskSessionEntry]>] = [:]
+        var exitCodes: [URL: ParsedFile<Int>] = [:]
+        var text: [URL: ParsedFile<String>] = [:]
+    }
+
     private struct ArchiveRecord {
         let id: String
         let startedAt: Date
@@ -371,44 +443,7 @@ public struct TaskStatusParser: Sendable {
         var lastMessageURL: URL?
         var briefURL: URL?
 
-        var exitCode: Int? {
-            if
-                let eventsURL,
-                let contents = TaskStatusParser.readTail(eventsURL),
-                let exitCode = TaskStatusParser.exitCode(
-                    fromEventsContents: contents
-                )
-            {
-                return exitCode
-            }
-            if
-                let runLogURL,
-                let contents = TaskStatusParser.readTail(runLogURL)
-            {
-                return TaskStatusParser.exitCode(
-                    fromRunLogContents: contents
-                )
-            }
-            return nil
-        }
-
-        var completionDate: Date? {
-            if
-                let eventsURL,
-                let contents = TaskStatusParser.readTail(eventsURL),
-                TaskStatusParser.exitCode(fromEventsContents: contents) != nil
-            {
-                return eventsModificationDate
-            }
-            if
-                let runLogURL,
-                let contents = TaskStatusParser.readTail(runLogURL),
-                TaskStatusParser.exitCode(fromRunLogContents: contents) != nil
-            {
-                return runLogModificationDate
-            }
-            return nil
-        }
+        var completion: (code: Int, date: Date?)?
 
         var lastLogActivityAt: Date? {
             [eventsModificationDate, runLogModificationDate]
@@ -424,7 +459,7 @@ public struct TaskStatusParser: Sendable {
         let sessionUUID: String
     }
 
-    private func archiveRecords() -> [ArchiveRecord] {
+    private func archiveRecords(knownStarts: [String: Date]) -> [ArchiveRecord] {
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .contentModificationDateKey
@@ -437,20 +472,20 @@ public struct TaskStatusParser: Sendable {
             return []
         }
 
-        let formatter = Self.archiveDateFormatter(timeZone: timeZone)
+        lazy var formatter = Self.archiveDateFormatter(timeZone: timeZone)
         var records: [String: ArchiveRecord] = [:]
         for url in urls {
             let filename = url.lastPathComponent
+            guard filename.count > 15,
+                  filename[filename.index(filename.startIndex, offsetBy: 8)] == "-" else { continue }
+            let id = String(filename.prefix(15))
             guard
-                filename.count > 15,
-                filename[filename.index(filename.startIndex, offsetBy: 8)] == "-",
-                let startedAt = formatter.date(from: String(filename.prefix(15))),
+                let startedAt = knownStarts[id] ?? records[id]?.startedAt ?? formatter.date(from: id),
                 let values = try? url.resourceValues(forKeys: keys),
                 values.isRegularFile == true
             else {
                 continue
             }
-            let id = String(filename.prefix(15))
             var record = records[id] ?? ArchiveRecord(
                 id: id,
                 startedAt: startedAt,
@@ -511,11 +546,7 @@ public struct TaskStatusParser: Sendable {
             .isRegularFileKey,
             .contentModificationDateKey
         ]
-        guard let enumerator = FileManager.default.enumerator(
-            at: codexSessionsDirectory,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
-        ) else {
+        guard let enumerator = enumerateRollouts(codexSessionsDirectory, Array(keys)) else {
             return []
         }
 
@@ -712,10 +743,6 @@ public struct TaskStatusParser: Sendable {
         } catch {
             return nil
         }
-    }
-
-    private func readText(_ url: URL) -> String? {
-        Self.readText(url)
     }
 
     private static func readText(_ url: URL) -> String? {
