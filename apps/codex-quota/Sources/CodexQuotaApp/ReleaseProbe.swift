@@ -103,8 +103,13 @@ final class ReleaseProbe: NSObject, NSApplicationDelegate {
         readingQuota = true
         quota.check { [self] result in
             readingQuota = false
-            guard case let .snapshot(snapshot) = result else { fail("quota"); return }
-            model.update(snapshot: snapshot)
+            switch result {
+            case let .failure(error):
+                fail(error.canReuseServer ? "quota-network" : "quota")
+                return
+            case let .snapshot(snapshot):
+                model.update(snapshot: snapshot)
+            }
             if initial { Task { await self.exercisePanels() } }
             else { send("quota-tick") }
         }

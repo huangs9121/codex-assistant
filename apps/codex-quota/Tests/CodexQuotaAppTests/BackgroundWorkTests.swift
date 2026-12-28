@@ -4,6 +4,16 @@ import Testing
 
 @Suite(.serialized) @MainActor
 struct BackgroundWorkTests {
+    @Test func onlyCompletedNetworkFailuresCanKeepTheQuotaServer() {
+        typealias Failure = CodexRateLimitController.Failure
+        for message in ["Error sending request", "DNS error", "connection reset", "connection refused", "timed out"] {
+            #expect(Failure.serverError(message).canReuseServer)
+        }
+        for failure in [Failure.exited, .timedOut, .unreadable, .serverError("authentication required")] {
+            #expect(!failure.canReuseServer)
+        }
+    }
+
     @Test func closedPopoverReleasesItsContentAndCanReopen() async throws {
         _ = NSApplication.shared
         let delegate = AppDelegate()

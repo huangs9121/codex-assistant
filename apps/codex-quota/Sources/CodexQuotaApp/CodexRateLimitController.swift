@@ -24,6 +24,13 @@ final class CodexRateLimitController {
                 .contains { lowered.contains($0) }
         }
 
+        // A completed RPC reporting an upstream connection failure is still
+        // evidence of a responsive CLI. Reset for malformed replies and timeouts.
+        var canReuseServer: Bool {
+            guard case let .serverError(message) = self else { return false }
+            return Self.isNetworkError(message)
+        }
+
         /// Shown in the quota line's help so a failed read explains itself.
         var message: String {
             switch self {
@@ -267,9 +274,9 @@ final class CodexRateLimitController {
         if let snapshot = AccountRateLimitsParser.snapshot(from: data) {
             request.completion(.snapshot(snapshot))
         } else {
-            // Start from a fresh server next time in case this one has gone bad.
-            stopServer()
-            request.completion(.failure(Self.failure(in: root)))
+            let failure = Self.failure(in: root)
+            if !failure.canReuseServer { stopServer() }
+            request.completion(.failure(failure))
         }
     }
 
