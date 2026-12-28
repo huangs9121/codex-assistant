@@ -34,6 +34,19 @@ class PerformanceGateTests(unittest.TestCase):
         gate.assess(candidate, self.valid)
         self.assertEqual(candidate["baseline_changes"]["codex"]["disk_write_bytes"], 15_000_000)
 
+    def test_bootstrap_cli_uses_all_previous_measurements(self):
+        import statistics
+        previous = json.loads(gate.BASELINE.read_text())
+        rows = previous["codex_rate_samples"]
+        self.assertEqual(len(rows), 4)
+        self.assertTrue(all(row["seconds"] >= gate.SECONDS for row in rows))
+        for key in ("cpu_pct", "power_mw", "wakeups_per_sec"):
+            self.assertAlmostEqual(previous["metrics"]["codex"][key],
+                                   statistics.median(row[key] for row in rows), delta=1e-5)
+        candidate = deepcopy(self.valid)
+        candidate["metrics"]["codex"]["wakeups_per_sec"] = 5
+        self.reject(candidate)
+
     def test_each_limit_blocks_at_boundary(self):
         for role, limits in gate.BUDGETS.items():
             for key, value in {**gate.COMMON, **limits}.items():

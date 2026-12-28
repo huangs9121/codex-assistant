@@ -133,7 +133,7 @@ outputs/Codex Quota-arm64.zip.sha256
 
 主进程平均 CPU 必须低于单核 2%，RSS 和 physical footprint 中位数均须低于 150 MB。主进程、Codex 子进程和助手各自的 CPU 功率、唤醒、读写、内存增长和创建进程频率也须满足 [检查脚本](apps/codex-quota/Scripts/check_release_performance.py) 的限制。CPU 能量计数只反映 CPU 侧功耗。缺失证据、超标、出现明显回退或换包都将阻断打标签和上传。
 
-在本机保存 `outputs/release-performance-v版本号.json`，不要提交报告。换工作区时将上一正式版报告放进新工作区的 `outputs/`。脚本会根据 GitHub 最新正式版及安装包摘要核对基线。1.6.2 的公开包没有实测入口，首次对比使用加入实测入口的本机 1.6.2 节能构建，后续只接受对应公开包的通过报告。发布后自动回下载核验更新链路。
+在本机保存 `outputs/release-performance-v版本号.json`，不要提交报告。换工作区时将上一正式版报告放进新工作区的 `outputs/`。脚本会根据 GitHub 最新正式版及安装包摘要核对基线。1.6.2 的公开包没有实测入口，首次对比使用加入实测入口的本机 1.6.2 节能构建。该版 Codex 子进程的 CPU、功率和唤醒率取同机插电四轮中位数，原始值保留在[首次基线](apps/codex-quota/Scripts/release_baseline.json)中。后续只接受对应公开包的通过报告。发布后自动回下载核验更新链路。
 
 ## 重置动态数据来源
 

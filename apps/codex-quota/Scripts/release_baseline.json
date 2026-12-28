@@ -29,14 +29,41 @@
       "logical_write_bytes": 0
     },
     "codex": {
-      "cpu_pct": 0.03388,
-      "power_mw": 1.04201,
-      "wakeups_per_sec": 1.16665,
+      "cpu_pct": 0.08595,
+      "power_mw": 0.37338,
+      "wakeups_per_sec": 2.4791,
       "rss_median_bytes": 85671936,
       "footprint_median_bytes": 33604688,
       "disk_read_bytes": 0,
       "disk_write_bytes": 258048,
       "logical_write_bytes": 772424
     }
-  }
+  },
+  "codex_rate_source": "Median of four AC-powered 1.6.2 measurements on the same Mac. Two previous idle runs, the probe run, and a concurrent-era installed app measurement. All at the same 15-second refresh cadence.",
+  "codex_rate_samples": [
+    {
+      "seconds": 125.633,
+      "cpu_pct": 0.0777,
+      "power_mw": 0.296,
+      "wakeups_per_sec": 2.88141
+    },
+    {
+      "seconds": 92.637,
+      "cpu_pct": 0.0942,
+      "power_mw": 0.331,
+      "wakeups_per_sec": 2.0834
+    },
+    {
+      "seconds": 72.00077,
+      "cpu_pct": 0.03388,
+      "power_mw": 1.04201,
+      "wakeups_per_sec": 1.16665
+    },
+    {
+      "seconds": 72.00492,
+      "cpu_pct": 0.09685,
+      "power_mw": 0.41575,
+      "wakeups_per_sec": 2.8748
+    }
+  ]
 }
