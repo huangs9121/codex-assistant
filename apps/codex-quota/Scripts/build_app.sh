@@ -89,8 +89,23 @@ mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources" "$STAGI
 
 swift build "${SWIFT_FLAGS[@]}" -c release --arch arm64
 BIN_DIR="$(swift build "${SWIFT_FLAGS[@]}" -c release --arch arm64 --show-bin-path)"
-cp "$BIN_DIR/CodexQuotaApp" "$STAGING_APP/Contents/MacOS/CodexQuotaApp"
-cp "$BIN_DIR/CodexQuotaSleepHelper" "$STAGING_APP/Contents/Library/LaunchServices/CodexQuotaSleepHelper"
+# The linker keeps build paths in local debug symbols, even in an optimized
+# binary. Remove them from staged copies only, before signing the bundle.
+APP_BINARY="$STAGING_APP/Contents/MacOS/CodexQuotaApp"
+HELPER_BINARY="$STAGING_APP/Contents/Library/LaunchServices/CodexQuotaSleepHelper"
+xcrun strip -S -o "$APP_BINARY" "$BIN_DIR/CodexQuotaApp"
+xcrun strip -S -o "$HELPER_BINARY" "$BIN_DIR/CodexQuotaSleepHelper"
+python3 -B - "$PACKAGE_ROOT" "$APP_BINARY" "$HELPER_BINARY" <<'PYTHON'
+from pathlib import Path
+import os
+import sys
+
+paths = [Path(sys.argv[1]).resolve(), Path.home().resolve()]
+for binary in map(Path, sys.argv[2:]):
+    data = binary.read_bytes()
+    if any(os.fsencode(path) + b"/" in data for path in paths):
+        sys.exit(f"Local build path found in {binary.name}")
+PYTHON
 
 # Approved Chenshou assets; keep the bundle identity and update path stable.
 cp "$PACKAGE_ROOT/Resources/chenshou.icns" "$STAGING_APP/Contents/Resources/icon.icns"

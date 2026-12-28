@@ -16,6 +16,11 @@ TEMP_DIR=""
 
 cleanup() {
     if [[ -n "$TEMP_DIR" ]]; then
+        # Running the extracted candidate can register it as another app.
+        local register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+        if [[ -x "$register" && -x "$TEMP_DIR/Codex Quota.app/Contents/MacOS/CodexQuotaApp" ]]; then
+            "$register" -u "$TEMP_DIR/Codex Quota.app" || echo "Check temporary app registration" >&2
+        fi
         rm -rf "$TEMP_DIR"
     fi
 }
